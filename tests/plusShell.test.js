@@ -126,7 +126,8 @@ test('runAdmin: tried as is first; asked again through UAC only when Windows say
 test('every synced file is exactly the upstream one the manifest records, and every require() resolves', () => {
   const m = readManifest();
   assert.ok(Object.keys(m.files).length >= 25);
-  assert.match(m.ref, /^v\d+\.\d+\.\d+/);
+  // a tag (v1.41.0), or the release branch while its tag is not out yet (upstream/release/v1.48.1)
+  assert.match(m.ref, /(^|\/)v\d+\.\d+\.\d+/);
   assert.match(m.commit, /^[0-9a-f]{40}$/);
   assert.deepEqual(verify(m), [], 'a synced file was edited — wrap it instead (docs/SYNC.md)');
   assert.deepEqual(missingRequires(), []);

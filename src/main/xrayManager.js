@@ -13,7 +13,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { DEFAULT_ENGINE, engineExe, engineRunArgs, engineTestArgs, engineLabel, xrayEngines, engineFormat } = require('./engines');
-const { adaptForCore, needsCoreVersion } = require('./coreCompat');
+const { adaptForCore, needsCoreVersion, compatNotes } = require('./coreCompat');
 const net = require('net');
 
 /** Upstream's plaintext-outbound refusal (infra/conf/xray.go); the patterniha fork lifts it. */
@@ -426,15 +426,29 @@ class XrayManager {
   forgetVersions() { this._versions = {}; this._validated.clear(); }
 
   /**
-   * The config in the form THIS core's version takes (coreCompat.js: mKCP's
-   * header and seed, hysteria's port hopping moved between 2026 releases).
-   * Only a config holding such a transport costs the `version` call.
+   * The config in the form THIS core's version takes (coreCompat.js: where a
+   * proxy outbound keeps its server — nested or flat — and its Mux, mKCP's
+   * header and seed, hysteria's port hopping: all moved between releases).
+   * Nearly every config holds a proxy outbound, so nearly every one costs the
+   * `version` call — once per core file: the answer is cached (forgetVersions).
    */
   async forCore(config, engineId) {
     if (!needsCoreVersion(config)) return config;
     const { id } = this.resolveEngine(engineId, { quiet: true });
     if (engineFormat(id) !== 'xray') return config;
     return adaptForCore(config, await this.version(id));
+  }
+
+  /**
+   * forCore without a turn of the event loop when the core's version is
+   * already known (every start but the first after a launch or a download):
+   * the config itself then, else forCore's promise. start() and startTest()
+   * spawn in the tick they were called in whenever they can.
+   */
+  forCoreNow(config, id) {
+    if (!needsCoreVersion(config) || engineFormat(id) !== 'xray') return config;
+    const v = this._versions[id];
+    return v ? adaptForCore(config, v) : this.forCore(config, id);
   }
 
   /** Write config to disk. */
@@ -715,9 +729,13 @@ class XrayManager {
       throw new Error('xray binary not found');
     }
 
-    // (awaited only when there is something to adapt: start() spawns in the
-    // same tick it was called in otherwise, which the callers' ordering relies on)
-    const cfgPath = this.writeConfig(needsCoreVersion(config) ? await this.forCore(config, id) : config);
+    // (awaited only when the core's version has to be asked first: start()
+    // spawns in the same tick it was called in otherwise, which the callers'
+    // ordering relies on)
+    const adapted = this.forCoreNow(config, id);
+    const cfgPath = this.writeConfig(adapted && typeof adapted.then === 'function' ? await adapted : adapted);
+    // what this core's version cannot do that the config asked for (a Mux on Trojan from 26.11.24 on)
+    if (engineFormat(id) === 'xray') for (const line of compatNotes(config, this._versions[id] || '')) this.onLog(line, 'warn');
     this.onLog(`Starting ${path.basename(bin)} with ${path.basename(cfgPath)}`, 'info');
 
     this.proc = spawn(bin, engineRunArgs(id, cfgPath), {
@@ -734,6 +752,7 @@ class XrayManager {
     // it replaced is not mixed in.
     let recent = '';
     let earlyExit = null;
+    let started = null;   // ends the grace below early: the core said it started (W10)
     this.recent = '';
     this._recentOf = proc;
 
@@ -744,6 +763,7 @@ class XrayManager {
       const text = buf.toString('utf8');
       recent = (recent + text).slice(-4000);
       if (this._recentOf === proc) this.recent = recent;
+      if (started && STARTED_LINE.test(recent)) started();
       for (const line of text.split(/\r?\n/)) {
         if (line.trim()) gate.line(line.trim(), level);
       }
@@ -773,10 +793,18 @@ class XrayManager {
 
     // Grace period to detect an immediate crash (bad chain / routing config).
     // If xray dies within this window, throw the REAL core error so the UI can
-    // show it instead of a silent "connected then dropped".
+    // show it instead of a silent "connected then dropped". It ends early once
+    // the core says it started (plan 02 W10): Xray logs "Xray <v> started" —
+    // sing-box "sing-box started" — only after every inbound is listening and
+    // every outbound is up, so nothing a start can fail at is left. 1.2 s on
+    // every connect, and a traffic gap on every in-place reload, was the
+    // whole window whatever the core did. A log level that hides the line
+    // (error, none) waits the full window, as before.
     const crashed = await new Promise((resolve) => {
-      const timer = setTimeout(() => { earlyExit = null; resolve(null); }, 1200);
-      earlyExit = (info) => { clearTimeout(timer); resolve(info); };
+      const timer = setTimeout(() => { earlyExit = null; started = null; resolve(null); }, START_GRACE_MS);
+      earlyExit = (info) => { clearTimeout(timer); started = null; resolve(info); };
+      started = () => { clearTimeout(timer); earlyExit = null; started = null; resolve(null); };
+      if (STARTED_LINE.test(recent)) started();
     });
 
     if (crashed) {
@@ -826,7 +854,8 @@ class XrayManager {
     // numbered as well: the mux probes start up to three at once, and two in
     // the same millisecond shared one file — and one's cleanup deleted both's
     const cfgPath = path.join(this.dataDir, `test-${Date.now()}-${++this._testSeq}.json`);
-    fs.writeFileSync(cfgPath, JSON.stringify(needsCoreVersion(testConfig) ? await this.forCore(testConfig, id) : testConfig, null, 2), 'utf8');
+    const adapted = this.forCoreNow(testConfig, id);
+    fs.writeFileSync(cfgPath, JSON.stringify(adapted && typeof adapted.then === 'function' ? await adapted : adapted, null, 2), 'utf8');
 
     const proc = spawn(bin, engineRunArgs(id, cfgPath), { cwd: path.dirname(bin), windowsHide: true, env: this.spawnEnv() });
 
@@ -846,8 +875,11 @@ class XrayManager {
     // an unhandled rejection, which is the same crash by another route. The
     // caller finds out the ordinary way: the test through it times out.
     failed.catch(() => {});
-    // give it a moment to bind — and lose the race if it never starts
-    await Promise.race([delay(500), failed]);
+    // give it a moment to bind — and lose the race if it never starts. The
+    // moment ends once its SOCKS port takes a connection (plan 02 W10): the
+    // port was picked free for this core a moment ago, so what answers is it.
+    const sock = socksInboundOf(testConfig);
+    await Promise.race([sock ? untilListening(sock.port, TEST_GRACE_MS) : delay(TEST_GRACE_MS), failed]);
     return {
       proc,
       cleanup: () => {
@@ -862,6 +894,55 @@ class XrayManager {
 }
 
 function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+/** The most a core start waits for an early crash (start) — ended early by STARTED_LINE. */
+const START_GRACE_MS = 1200;
+/** The most a test core is given to bind (startTest) — ended early by its SOCKS port answering. */
+const TEST_GRACE_MS = 500;
+/** What Xray logs once Start() succeeded ("core: Xray 26.3.27 started"), and sing-box ("sing-box started (0.12s)"). */
+const STARTED_LINE = /\b(?:Xray|sing-box)\s+(?:\S+\s+)?started\b/i;
+
+/** The loopback port of a config's SOCKS inbound (`socks-in` first), or null. */
+function socksInboundOf(config) {
+  const list = (config && Array.isArray(config.inbounds) ? config.inbounds : []).filter((i) => i && i.protocol === 'socks' && Number(i.port) > 0);
+  const ib = list.find((i) => i.tag === 'socks-in') || list[0];
+  return ib ? { port: Number(ib.port) } : null;
+}
+
+/**
+ * Resolves true once 127.0.0.1:`port` takes a TCP connection, false at `capMs`.
+ * A new attempt every `everyMs` without waiting for the last to fail: on
+ * Windows a refused loopback connect takes about a second to say so (the SYN
+ * is retried), so one attempt at a time would see the listener late.
+ */
+function untilListening(port, capMs, everyMs = 50) {
+  return new Promise((resolve) => {
+    const socks = new Set();
+    let over = false;
+    let tick = null;
+    const finish = (v) => {
+      if (over) return;
+      over = true;
+      clearTimeout(cap);
+      clearTimeout(tick);
+      for (const s of socks) { try { s.destroy(); } catch { /* gone */ } }
+      resolve(v);
+    };
+    const cap = setTimeout(() => finish(false), capMs);
+    const attempt = () => {
+      if (over) return;
+      let s = null;
+      try { s = net.connect({ host: '127.0.0.1', port }); } catch { s = null; }
+      if (s) {
+        socks.add(s);
+        s.once('connect', () => finish(true));
+        s.once('error', () => { socks.delete(s); try { s.destroy(); } catch { /* gone */ } });
+      }
+      tick = setTimeout(attempt, everyMs);
+    };
+    attempt();
+  });
+}
 
 /** A validation's `killed` (validate: its -test never gave a verdict), carried into validateWithFallback's answer. */
 function killedOf(r) { return r && r.killed ? { killed: true } : {}; }
@@ -918,8 +999,45 @@ function getFreePorts(n) {
   });
 }
 
+/** Can a listener take 127.0.0.1:`port` right now? (bound and closed again at once) */
+function portIsFree(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', () => resolve(false));
+    try {
+      srv.listen(port, '127.0.0.1', () => srv.close(() => resolve(true)));
+    } catch { resolve(false); }
+  });
+}
+
+/**
+ * The loopback ports a connect writes into its config — the control API's and
+ * the chain relay's — kept across connects while they are free (plan 02 W5).
+ * Each connect took two new random ports, so a chain, a group or an advanced
+ * plan with a hop built new bytes every time and its `-test` (1-6 s) never hit
+ * the validation cache, whose key is the config's bytes. `take(n)` hands back
+ * the last n ports when every one of them is still free, n new ones otherwise.
+ * Nothing else in the config changes: only which numbers it carries.
+ */
+function portKeeper({ fresh = getFreePorts, isFree = portIsFree } = {}) {
+  let last = null;
+  return {
+    async take(n) {
+      if (last && last.length === n) {
+        const free = await Promise.all(last.map((p) => isFree(p).catch(() => false)));
+        if (free.every(Boolean)) return last.slice();
+      }
+      last = await fresh(n);
+      return last.slice();
+    }
+  };
+}
+
 module.exports = {
+  portIsFree, portKeeper,
   XrayManager, getFreePort, getFreePorts, PLAINTEXT_REJECT, FINALMASK_SINCE, ECH_SINCE, usesEch,
   MASQUE_SINCE, MASQUE_WARP_SINCE, usesMasque, usesMasqueWarp, ECH_OUTBOUND_SINCE, usesEchOutbound,
-  GROUP_LOOPBACK_SINCE, runsGroup, versionBelow, floodGate, floodKey, PATTN_OOB_SINCE, pattnOobNeeds, pattnOobWhat
+  GROUP_LOOPBACK_SINCE, runsGroup, versionBelow, floodGate, floodKey, PATTN_OOB_SINCE, pattnOobNeeds, pattnOobWhat,
+  START_GRACE_MS, TEST_GRACE_MS, STARTED_LINE, socksInboundOf, untilListening
 };
