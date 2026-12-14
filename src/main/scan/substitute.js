@@ -5,8 +5,10 @@
  *
  * The address goes where the protocol keeps it: `vnext[0]` (vless, vmess),
  * `servers[0]` (trojan, shadowsocks), the flat `settings.address/port`
- * (hysteria, MASQUE, and any flat shape a JSON config uses), a WireGuard
- * peer's `endpoint`. The names the server hides behind — TLS SNI, the
+ * (hysteria, MASQUE, and the flat form of the other four: a record kept
+ * before v3.3.4 from a JSON config that wrote it — records are nested since,
+ * as upstream's are, and the core's own form is written when it runs,
+ * coreCompat.js), a WireGuard peer's `endpoint`. The names the server hides behind — TLS SNI, the
  * WebSocket / HTTPUpgrade / XHTTP / h2 Host, the gRPC authority — stay on the
  * original host name, and are filled from it when the link left them empty.
  * That is the Cloudflare-fronting trick: any edge IP works as long as the
@@ -23,6 +25,7 @@ const { isIP } = require('net');
 const { addrPort } = require('./targets');
 const { masqueHttpOf } = require('../../renderer/serverFields');
 const { PROXY_PROTOCOLS } = require('../jsonImport');
+const { nestOutbound } = require('../coreCompat');
 
 const SUPPORTED = ['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria2', 'masque', 'wireguard'];
 
@@ -237,15 +240,18 @@ function canon(v) {
 /**
  * A JSON server's config (`json`) gets the same outbound, so the record stays
  * one config: its main outbound in `json.outbounds` — the one that is the
- * stored outbound, its tag aside — becomes the new one, tag kept.
+ * stored outbound, its tag aside — becomes the new one, tag kept. The config
+ * may say that outbound in the flat form while the record keeps it nested
+ * (jsonImport.recordFor), so the two are compared nested, as upstream's
+ * memberTag does; what goes in is the record's form.
  */
 function mirrorIntoJson(out, original) {
   const json = out.json;
   if (!isObj(json) || !Array.isArray(json.outbounds)) return;
-  const want = canon(original);
+  const want = canon(nestOutbound(original));
   const i = json.outbounds.findIndex((o) => {
     if (!isObj(o)) return false;
-    const c = Object.assign({}, o);
+    const c = Object.assign({}, nestOutbound(o));
     delete c.tag;
     return canon(c) === want;
   });

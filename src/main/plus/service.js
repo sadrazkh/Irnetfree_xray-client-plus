@@ -15,7 +15,7 @@ const path = require('path');
 const { Store } = require('../store');
 const { XrayManager } = require('../xrayManager');
 const { Downloader } = require('../downloader');
-const { createCoreVersionsApi, CORE_IDS } = require('../coreVersions');
+const { createCoreVersionsApi, CORE_IDS, keepsNewerCore } = require('../coreVersions');
 const { assetStatus } = require('../assets');
 const { xrayEngines, engineLabel } = require('../engines');
 const { createXServer } = require('../xserver');
@@ -157,6 +157,9 @@ function createPlusService(opts = {}) {
       if (!['xray', 'xray-pattn', 'geo'].includes(id)) return { ok: false, error: 'unknown component: ' + id };
       if (id !== 'geo' && coreBusy()) return { ok: false, error: 'busy', assets: assets() };
       try {
+        // Update never moves a core picked by hand above the tested version down to it (upstream D-048)
+        const kept = await keepsNewerCore(id, (c) => xray.version(c));
+        if (kept) { log(kept, 'info'); return { ok: false, error: kept, kept: true, assets: assets(), engines: engines() }; }
         const res = await downloader.download(id);
         if (CORE_IDS.includes(id)) afterCoreChanged(id);
         return { ok: true, files: res.files, assets: assets(), engines: engines() };

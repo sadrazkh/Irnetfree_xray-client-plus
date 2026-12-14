@@ -21,6 +21,11 @@ const IMPORTED_SOURCE = 'irnetfree';
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const newId = () => 'sv-' + crypto.randomBytes(6).toString('hex');
 
+/** A record in upstream's current stored shape; the same object when it already is, and never a throw. */
+function migrated(s) {
+  try { return migrateStoredServer(s); } catch { return s; }
+}
+
 /** A stored record as the list shows it: no keys, no outbound — those stay in main. */
 function summary(s) {
   return {
@@ -54,7 +59,9 @@ function irnetfreeStorePath(plusDataDir, env = process.env, platform = process.p
 function createConfigs({ store, dataDir, log = () => {}, readFile = (p) => fs.readFileSync(p, 'utf8') }) {
   const all = () => {
     const list = store.get(STORE_KEY, []);
-    return Array.isArray(list) ? list.filter(s => isObj(s) && s.id && isObj(s.outbound)) : [];
+    // read as upstream's startup migration leaves a record (parser.migrateStoredServer: a JSON config kept
+    // flat before v3.3.4 comes back nested); the file is rewritten by the next save, not here
+    return Array.isArray(list) ? list.filter(s => isObj(s) && s.id && isObj(s.outbound)).map(migrated) : [];
   };
   const save = (list) => store.set(STORE_KEY, list);
   const find = (id) => all().find(s => s.id === id) || null;

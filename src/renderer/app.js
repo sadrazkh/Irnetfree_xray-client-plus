@@ -252,6 +252,8 @@ async function downloadComponent(key, btn) {
     refreshCoreVersions();
     if (typeof window.plusEnginesChanged === 'function') window.plusEnginesChanged();
   } else if (res && (res.coreBusy || res.error === 'busy')) toast(t('comp.coreBusy'), 'warn');
+  // a core picked by hand above the tested version: Update leaves it (the service says why) — not a failure
+  else if (res && res.kept) toast(res.error, 'warn', 8000);
   else toast(t('t.downloadFailed') + ': ' + ((res && res.error) || ''), 'err');
   renderComponents();
 }

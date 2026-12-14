@@ -40,11 +40,41 @@ test('the dry run builds every server and scan shape — MASQUE, WARP and ECH am
     // the scan core of an SNI-able config carries the four variants; REALITY's three (no SNI)
     const ws = JSON.parse(fs.readFileSync(path.join(out, 'scan-vless-ws-tls.json'), 'utf8'));
     assert.equal(ws.inbounds.length, 4);
-    assert.deepEqual(ws.outbounds.filter(o => o.protocol === 'vless').map(o => o.settings.vnext[0].address), ['104.16.0.1', '2606:4700::1', '104.16.0.2', '104.16.0.3']);
+    // written for the suggested core: the flat form (coreCompat, upstream v1.48.1)
+    assert.deepEqual(ws.outbounds.filter(o => o.protocol === 'vless').map(o => o.settings.address), ['104.16.0.1', '2606:4700::1', '104.16.0.2', '104.16.0.3']);
+    // …and so is every other config, the Server tab's exits and client links among them: no nested server, no outbound-level mux
+    const SHAPED = ['vless', 'vmess', 'trojan', 'shadowsocks', 'socks', 'http'];
+    for (const f of fs.readdirSync(out)) {
+      for (const o of JSON.parse(fs.readFileSync(path.join(out, f), 'utf8')).outbounds || []) {
+        if (!SHAPED.includes(o.protocol)) continue;
+        assert.equal('vnext' in (o.settings || {}) || 'servers' in (o.settings || {}), false, `${f}: ${o.tag} is nested`);
+      }
+    }
     assert.equal(ws.outbounds[3].streamSettings.tlsSettings.serverName, 'front.example.org');
     const reality = JSON.parse(fs.readFileSync(path.join(out, 'scan-vless-reality-vision.json'), 'utf8'));
     assert.equal(reality.inbounds.length, 3);
     const wg = JSON.parse(fs.readFileSync(path.join(out, 'scan-wireguard.json'), 'utf8'));
     assert.equal(wg.outbounds[1].settings.peers[0].endpoint, '[2606:4700::1]:2408');
   } finally { fs.rmSync(out, { recursive: true, force: true }); }
+});
+
+test('the dry run for a core before the flat form (IRNF_CORE_VERSION=25.8.1) writes the nested one; for Xray-PattN 26.12.15 the flat one with no outbound-level mux', () => {
+  const run = (version) => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'irnf-plus-dry-'));
+    try {
+      const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'validate-configs.js')], {
+        env: Object.assign({}, process.env, { IRNF_VALIDATE_DRY: '1', IRNF_VALIDATE_OUT: out, IRNF_CORE_VERSION: version }), encoding: 'utf8', timeout: 60000
+      });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      return fs.readdirSync(out).flatMap(f => JSON.parse(fs.readFileSync(path.join(out, f), 'utf8')).outbounds || []);
+    } finally { fs.rmSync(out, { recursive: true, force: true }); }
+  };
+  const old = run('25.8.1').filter(o => o.protocol === 'vless' && !(o.settings && o.settings.reverse));
+  assert.ok(old.length > 20);
+  for (const o of old) assert.ok(Array.isArray(o.settings.vnext), `${o.tag} is nested for 25.8.1`);
+  const now = run('26.12.15');
+  for (const o of now) {
+    assert.equal('mux' in o, false, `${o.tag}: mux is settings.multiplex from 26.11.24`);
+    if (['vless', 'vmess', 'trojan', 'shadowsocks'].includes(o.protocol)) assert.equal(typeof o.settings.address, 'string', `${o.tag} is flat for 26.12.15`);
+  }
 });

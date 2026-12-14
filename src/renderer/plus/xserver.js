@@ -1569,6 +1569,7 @@
       catch (e) { res = { ok: false, error: (e && e.message) || String(e) }; }
       btn.disabled = false;
       if (res && res.ok) toast(t('xs.coreDownloaded'), 'ok');
+      else if (res && res.kept) toast(res.error, 'warn');
       else toast(t('xs.coreDownloadFailed') + (res && res.error ? ': ' + res.error : ''), 'err');
       refreshCore(false);
     };

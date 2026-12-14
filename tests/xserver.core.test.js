@@ -17,6 +17,7 @@ const { PassThrough } = require('node:stream');
 const { ServerCore, firewallArgs, parseServerVars } = require('../src/main/xserver/core');
 const { createXServer } = require('../src/main/xserver');
 const X = require('../src/main/xserver/config');
+const { adaptForCore } = require('../src/main/coreCompat');
 
 const UUID = '744eda5b-ae8d-49e9-a7df-ae672a3b12a7';
 const T0 = 1_800_000_000_000;
@@ -92,6 +93,8 @@ function fakeChild(pid) {
 function fakeXray(over) {
   return Object.assign({
     validate: async () => ({ ok: true }),
+    // xrayManager.forCore: the config in the form of the core's version; these fakes have no version to ask
+    forCore: async (cfg) => cfg,
     resolveEngine: (id) => ({ id: id || 'xray', bin: '/fake/bin/' + (id === 'xray-pattn' ? 'xray-pattn' : 'xray') }),
     binExists: (id) => id !== 'xray-pattn',
     spawnEnv: () => ({ FAKE_ENV: '1' }),
@@ -204,6 +207,52 @@ test('start(): the official core refusing a link without TLS to a public address
     assert.match(r.error, /prohibited.*install Xray-PattN.*TLS or REALITY/);
     assert.equal(h2.spawns.length, 0);
   } finally { h2.cleanup(); }
+});
+
+/* The exits' outbounds reach the core in the form of ITS version (upstream v1.48.1, coreCompat.js). */
+const EXIT_LINK = `vless://${UUID}@exit.example.com:443?encryption=none&type=ws&security=tls&sni=exit.example.com&host=exit.example.com&path=%2Fws#exit`;
+const withExit = () => model({ schema: 2, routing: { rules: [] }, outbounds: [{ id: 'exit', tag: 'exit', kind: 'link', link: EXIT_LINK }, { id: 'direct', tag: 'direct', kind: 'freedom' }] });
+/** forCore as xrayManager's: the version of the binary of this engine id, then coreCompat. */
+const forCoreOf = (versions, asked) => async (cfg, id) => { if (asked) asked.push(id || 'xray'); return adaptForCore(cfg, versions[id || 'xray']); };
+
+test('start() writes the config in the form of the version of the core it spawns: flat for Xray-PattN 26.12.15, nested before 25.10.15', async () => {
+  const asked = [];
+  const pattn = harness({ vars: VARS, model: Object.assign(withExit(), { engine: 'xray-pattn' }), xray: { binExists: () => true, forCore: forCoreOf({ xray: '25.8.1', 'xray-pattn': '26.12.15' }, asked) } });
+  try {
+    assert.deepEqual(await pattn.core.start(), { ok: true });
+    assert.deepEqual(asked, ['xray-pattn'], 'asked for the engine that runs it');
+    assert.equal(pattn.spawns[0].bin, '/fake/bin/xray-pattn');
+    const exit = pattn.configFile().outbounds.find(o => o.tag === 'exit');
+    assert.equal(exit.settings.address, 'exit.example.com');
+    assert.equal(exit.settings.id, UUID);
+    assert.equal('vnext' in exit.settings, false, 'Xray-PattN 26.11.30+ refuses the nested form');
+  } finally { await pattn.core.stop(); pattn.cleanup(); }
+  const old = harness({ vars: VARS, model: withExit(), xray: { forCore: forCoreOf({ xray: '25.8.1' }) } });
+  try {
+    assert.deepEqual(await old.core.start(), { ok: true });
+    assert.equal(old.configFile().outbounds.find(o => o.tag === 'exit').settings.vnext[0].address, 'exit.example.com');
+  } finally { await old.core.stop(); old.cleanup(); }
+});
+
+test('start() on the fork after the official core refused plaintext writes the FORK\'s form; a forCore that throws is a start error, nothing spawned', async () => {
+  const PLAIN = 'infra/conf: vless without TLS or other encryption is prohibited unless the server address is a private IP or domain';
+  const h = harness({ vars: VARS, model: withExit(), xray: {
+    binExists: () => true,
+    validate: async (cfg, id) => (id === 'xray-pattn' ? { ok: true } : { ok: false, error: PLAIN }),
+    forCore: forCoreOf({ xray: '25.8.1', 'xray-pattn': '26.12.15' })
+  } });
+  try {
+    assert.deepEqual(await h.core.start(), { ok: true });
+    assert.equal(h.core.status().engine, 'xray-pattn');
+    assert.equal(h.configFile().outbounds.find(o => o.tag === 'exit').settings.address, 'exit.example.com');
+  } finally { await h.core.stop(); h.cleanup(); }
+  const bad = harness({ vars: VARS, model: withExit(), xray: { forCore: async () => { throw new Error('no version'); } } });
+  try {
+    const r = await bad.core.start();
+    assert.equal(r.ok, false);
+    assert.match(r.error, /cannot adapt the config to the core: no version/);
+    assert.equal(bad.spawns.length, 0);
+  } finally { bad.cleanup(); }
 });
 
 test('start() writes <dataDir>/xserver/config.json, spawns like startTest does, and goes starting → running once the metrics port answers', withCore({ vars: VARS }, async (h) => {
@@ -861,6 +910,14 @@ test('xserver:preview — the config that would run; the metrics port is a stand
   await h.call('xserver:start');
   assert.equal((await h.call('xserver:preview')).config.metrics.listen, '127.0.0.1:41000');
 }));
+
+test('xserver:preview shows the form the installed core is given; with no core to ask, the model\'s own', async () => {
+  const data = { xserver: withExit() };
+  const flat = channels({ data, xray: { forCore: forCoreOf({ xray: '26.12.15' }) } });
+  try { assert.equal((await flat.call('xserver:preview')).config.outbounds.find(o => o.tag === 'exit').settings.address, 'exit.example.com'); } finally { flat.cleanup(); }
+  const none = channels({ data, xray: { forCore: async () => { throw new Error('core binary not found'); } } });
+  try { assert.equal((await none.call('xserver:preview')).config.outbounds.find(o => o.tag === 'exit').settings.vnext[0].address, 'exit.example.com'); } finally { none.cleanup(); }
+});
 
 test('xserver:otherSide — one item per reverse tag, for the other end of each pair', withChannels({ data: { xserver: model() } }, async (h) => {
   assert.deepEqual(await h.call('xserver:otherSide'), { items: [] });

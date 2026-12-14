@@ -398,17 +398,43 @@ test('a JSON server through a fragment helper: the target goes into its main out
   assert.deepEqual(src, before, 'the input is untouched');
 });
 
-test('a JSON server with a flat settings shape takes the target there', () => {
-  const flat = {
-    tag: 'proxy', protocol: 'vless',
-    settings: { address: 'f.example.com', port: 443, id: 'u', encryption: 'none' },
-    streamSettings: { network: 'xhttp', security: 'tls', tlsSettings: { serverName: 'f.example.com' }, xhttpSettings: { path: '/x' } }
-  };
-  const src = jsonServer({ outbounds: [flat] });
+const FLAT = () => ({
+  tag: 'proxy', protocol: 'vless',
+  settings: { address: 'f.example.com', port: 443, id: 'u', encryption: 'none' },
+  streamSettings: { network: 'xhttp', security: 'tls', tlsSettings: { serverName: 'f.example.com' }, xhttpSettings: { path: '/x' } }
+});
+
+test('a JSON config that writes the flat form is kept nested (upstream v1.48.1), takes the target there, and its json follows', () => {
+  const src = jsonServer({ outbounds: [FLAT()] });
+  assert.deepEqual(src.outbound.settings, { vnext: [{ address: 'f.example.com', port: 443, users: [{ id: 'u', encryption: 'none' }] }] });
+  assert.deepEqual(src.json.outbounds[0].settings, FLAT().settings, 'the config itself stays as it was written');
+  assert.deepEqual(dialOf(src), { addr: 'f.example.com', port: 443, sni: 'f.example.com', host: '' });
   const out = applyTarget(src, { addr: '2606:4700::1111', port: 8443 });
-  assert.deepEqual(out.outbound.settings, { address: '2606:4700::1111', port: 8443, id: 'u', encryption: 'none' });
+  assert.deepEqual(out.outbound.settings, { vnext: [{ address: '2606:4700::1111', port: 8443, users: [{ id: 'u', encryption: 'none' }] }] });
   assert.equal(out.outbound.streamSettings.xhttpSettings.host, 'f.example.com');
   assert.deepEqual(dialOf(out), { addr: '2606:4700::1111', port: 8443, sni: 'f.example.com', host: 'f.example.com' });
+  // the flat outbound of the config is found by the nested record, and becomes it — tag kept
+  assert.deepEqual(out.json.outbounds[0], Object.assign({ tag: 'proxy' }, out.outbound));
+});
+
+test('a record kept flat by an older version (settings.address) takes the target in the flat form, for each of the four protocols', () => {
+  const stream = { network: 'tcp', security: 'tls', tlsSettings: { serverName: 'f.example.com' } };
+  const flats = {
+    vless: { address: 'f.example.com', port: 443, id: 'u', encryption: 'none' },
+    vmess: { address: 'f.example.com', port: 443, id: 'u', security: 'auto' },
+    trojan: { address: 'f.example.com', port: 443, password: 'p' },
+    shadowsocks: { address: 'f.example.com', port: 443, method: 'aes-256-gcm', password: 'p' }
+  };
+  for (const [protocol, settings] of Object.entries(flats)) {
+    const src = { id: 'old', name: 'old', protocol, address: 'f.example.com', port: 443, source: 'json', outbound: { protocol, settings, streamSettings: stream },
+      json: { outbounds: [{ tag: 'proxy', protocol, settings, streamSettings: stream }] } };
+    const before = clone(src);
+    assert.deepEqual(dialOf(src), { addr: 'f.example.com', port: 443, sni: 'f.example.com', host: '' }, protocol);
+    const out = applyTarget(src, { addr: '104.16.1.2', port: 2053 });
+    assert.deepEqual(out.outbound.settings, Object.assign({}, settings, { address: '104.16.1.2', port: 2053 }), protocol);
+    assert.deepEqual(out.json.outbounds[0], Object.assign({ tag: 'proxy' }, out.outbound), protocol);
+    assert.deepEqual(src, before, 'the input is untouched');
+  }
 });
 
 test('a JSON chain is refused: the main outbound dials through another proxy (dialerProxy, proxySettings, or a freedom that does)', () => {
