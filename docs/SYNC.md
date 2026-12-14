@@ -34,9 +34,10 @@ Then read what changed (`git diff --stat`), run the gates above, and commit the 
 
 ## What is synced (v1.48.1)
 
-Synced on 2026-12-14 from the branch `upstream/release/v1.48.1` at `b2bffd49`: the tag `v1.48.1` was not out yet, and
-the release's last commit changes no synced file. [V: `upstream-sync.json` `ref`, `commit`] Sync again from the tag
-once it exists so the manifest names it (KI-27).
+Synced on 2026-12-14 from the tag `v1.48.1` (`5143405d`), first from the branch `upstream/release/v1.48.1` before the tag
+was out (`b2bffd49`, then `30f60632` with the review's `coreCompat.js` fixes). [V: `upstream-sync.json` `ref`, `commit`] The
+clone's old `v*` tags still make `git fetch --tags upstream` fail; the tag was fetched alone
+(`git fetch upstream refs/tags/v1.48.1:refs/tags/v1.48.1`).
 
 | Area | Files |
 |---|---|

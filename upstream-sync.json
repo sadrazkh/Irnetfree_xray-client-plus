@@ -1,8 +1,8 @@
 {
   "remote": "upstream",
   "url": "https://github.com/sadrazkh/Irnetfree_xray-client.git",
-  "ref": "upstream/release/v1.48.1",
-  "commit": "30f60632246ac9e68d957a08fd1a1cebdd313c29",
+  "ref": "v1.48.1",
+  "commit": "5143405dc96adf3bc385ee8faf95ac599c5352b1",
   "syncedAt": "2026-12-14",
   "files": {
     "src/main/assets.js": "024db2d4e230394e18595a00b443bc7df56e1d35158fea91380b69c4fb677de1",

@@ -15,8 +15,8 @@ It is not a client. No connect button, TUN, system proxy, subscription fetch by 
 
 | Fact | Value | Status |
 |---|---|---|
-| Version | 3.3.4 (not tagged or released yet; branch `sync/v1.48.1`) | V: `package.json` `version` |
-| Upstream code synced from | client `v1.48.1` (branch `upstream/release/v1.48.1` at `b2bffd49`; its tag was not out yet), on 2026-12-14 | V: `upstream-sync.json` `ref`, `commit`, `syncedAt` |
+| Version | 3.3.4 (released 2026-12-14) | V: `package.json` `version` |
+| Upstream code synced from | client `v1.48.1` (tag, `5143405d`), on 2026-12-14 | V: `upstream-sync.json` `ref`, `commit`, `syncedAt` |
 | Synced files | 47, all hashes match this checkout | V: `upstream-sync.json` `files`, recomputed with the `hashOf` rule of `scripts/sync-upstream.js` |
 | Own files under `src/` and `scripts/` | 38 | V: `git ls-files` minus the manifest |
 | Runtime npm dependencies | none; dev only: Electron and electron-builder | V: `package.json` has no `dependencies` |
