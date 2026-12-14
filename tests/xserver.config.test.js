@@ -392,6 +392,29 @@ test('bridge via a stored server clones its stream settings (pin applied, allowI
   assert.deepEqual(c.routing.rules.at(-1), { type: 'field', inboundTag: ['bridge'], outboundTag: 'direct' });
 });
 
+test('a stored config kept in the flat form (a JSON config saved before v3.3.4) is an exit and a bridge like any other', () => {
+  const nested = F.VLESS_WS_TLS.outbound;
+  const flat = Object.assign({}, F.VLESS_WS_TLS, { outbound: Object.assign({}, nested, { settings: { address: 'a.example.com', port: 443, id: 'uuid-a', encryption: 'none', flow: '' } }) });
+  const before = JSON.stringify(flat);
+  const exit = build(model({ outbounds: [out('exit', 'server', { serverId: 'sv-vless' }), out('block', 'blackhole')] }), { servers: [flat] });
+  assert.deepEqual(exit.outbounds[0].settings, nested.settings, 'built nested, as every record is; the core\'s own form is written when it starts');
+  const m = model({ outbounds: DIRECT_BLOCK.concat([out('interconn', 'server', { serverId: 'sv-vless', reverseTag: 'bridge' })]), routing: { rules: [BRIDGE_RULE] } });
+  assert.deepEqual(X.validateModel(m, { servers: [flat] }).errors, []);
+  const bridge = build(m, { servers: [flat] });
+  assert.deepEqual(bridge.outbounds[2].settings, { address: 'a.example.com', port: 443, id: 'uuid-a', flow: '', encryption: 'none', reverse: { tag: 'bridge' } });
+  const other = X.otherSideSnippet(m, { servers: [flat] });
+  assert.equal(other.items[0].snippet.inbounds[0].settings.clients[0].id, 'uuid-a');
+  assert.equal(JSON.stringify(flat), before, 'the stored record is not touched');
+});
+
+test('a bridge\'s flat outbound stays as it is for every core that reads the flat form (coreCompat leaves reverse where the core wants it)', () => {
+  const { adaptForCore } = require('../src/main/coreCompat');
+  const c = build(model({ outbounds: DIRECT_BLOCK.concat([out('interconn', 'server', { serverId: 'sv-vless', reverseTag: 'bridge' })]), routing: { rules: [BRIDGE_RULE] } }), { servers: [F.VLESS_WS_TLS] });
+  for (const v of ['25.10.15', '26.3.27', '26.11.9', '26.12.15', '']) {
+    assert.deepEqual(adaptForCore(c, v).outbounds[2].settings, c.outbounds[2].settings, v || 'unknown version');
+  }
+});
+
 test('bridge with a reality + vision portal link keeps the flow and the reality client block', () => {
   const link = `vless://${UUID_B}@203.0.113.9:443?encryption=none&flow=xtls-rprx-vision&type=tcp&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${PUB}&sid=${SHORT}#p`;
   const c = build(model({ outbounds: DIRECT_BLOCK.concat([out('interconn', 'link', { link, reverseTag: 'bridge' })]) }));

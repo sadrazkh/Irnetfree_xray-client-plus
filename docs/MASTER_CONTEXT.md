@@ -1,4 +1,4 @@
-Last verified: 2026-11-08
+Last verified: 2026-12-14 (the "Current state" table; the rest as of 2026-11-08)
 Scope checked: every tracked file at `docs/baseline` HEAD (code identical to tag `v3.3.3`: `git diff v3.3.3..HEAD` touches only `CLAUDE.md` and `DOCUMENTATION_RULES.md`). Nothing was executed: no app, test, core or scan.
 
 # IRNetFree Plus: master context
@@ -15,12 +15,12 @@ It is not a client. No connect button, TUN, system proxy, subscription fetch by 
 
 | Fact | Value | Status |
 |---|---|---|
-| Version | 3.3.3 | V: `package.json` `version`, tag `v3.3.3` |
-| Upstream code synced from | client tag `v1.41.0`, on 2026-11-01 | V: `upstream-sync.json` `ref`, `syncedAt` |
-| Synced files | 41, all hashes match this checkout | V: `upstream-sync.json` `files`, recomputed with the `hashOf` rule of `scripts/sync-upstream.js` |
+| Version | 3.3.4 (released 2026-12-14) | V: `package.json` `version` |
+| Upstream code synced from | client `v1.48.1` (tag, `5143405d`), on 2026-12-14 | V: `upstream-sync.json` `ref`, `commit`, `syncedAt` |
+| Synced files | 47, all hashes match this checkout | V: `upstream-sync.json` `files`, recomputed with the `hashOf` rule of `scripts/sync-upstream.js` |
 | Own files under `src/` and `scripts/` | 38 | V: `git ls-files` minus the manifest |
 | Runtime npm dependencies | none; dev only: Electron and electron-builder | V: `package.json` has no `dependencies` |
-| Automated tests | 21 files, 416 `test()` call sites (counted, not run here) | V: `tests/*.test.js` |
+| Automated tests | 22 files, 436 tests; `npm test` ran 436 / 436 on 2026-12-14 (Windows, Node 22) | V: `tests/*.test.js`, the run |
 | Real-hardware acceptance | mostly unproven by anything in the repo | see `IMPLEMENTATION_STATUS.md` |
 
 ## Two kinds of code
@@ -29,7 +29,7 @@ This is the most important fact about the repository.
 
 | Kind | What | Rule |
 |---|---|---|
-| **Synced verbatim** | The 41 files in `upstream-sync.json` `files`: parser, config builder, core runner, downloader, version picker, stylesheets, `src/server/guard.js` and others | **Never edit here, not one line.** `tests/plusShell.test.js` fails on any change. Wrap the file, or fix it upstream and sync. Details: [SYNC.md](SYNC.md) |
+| **Synced verbatim** | The 47 files in `upstream-sync.json` `files`: parser, config builder, core runner, downloader, version picker, stylesheets, `src/server/guard.js` and others | **Never edit here, not one line.** `tests/plusShell.test.js` fails on any change. Wrap the file, or fix it upstream and sync. Details: [SYNC.md](SYNC.md) |
 | **This project's own** | `src/main/main.js`, `src/main/plus/`, `src/main/scan/`, `src/main/xserver/`, `src/preload/`, `src/server/server.js`, `src/server/web-api.js`, `src/renderer/index.html`, `src/renderer/app.js`, `src/renderer/plus/`, five scripts, `tests/` | Edit freely, under `AI_WORKING_GUIDELINES.md` |
 
 Synced files sit in the same folders as own code (`src/server/guard.js` beside `server.js`, `src/renderer/*.css` beside `app.js`), so check the manifest, not the directory. The split path by path is in `ARCHITECTURE.md`.

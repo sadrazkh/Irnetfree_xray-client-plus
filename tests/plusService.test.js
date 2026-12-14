@@ -18,6 +18,8 @@ const path = require('node:path');
 
 const { createPlusService, cmpVersion, DEFAULT_SETTINGS } = require('../src/main/plus/service');
 const { createConfigs, irnetfreeStorePath } = require('../src/main/plus/configs');
+const { XrayManager } = require('../src/main/xrayManager');
+const { SUGGESTED } = require('../src/main/coreVersions');
 const { INVOKE } = require('../src/main/plus/apiMap');
 const F = require('./fixtures');
 
@@ -152,11 +154,47 @@ test('a scan’s winning row goes into the configs through the same list (scan:a
 });
 
 test('assets:download takes the cores and the geo files only; a core is not swapped while the server runs on it', async (t) => {
-  const { s } = service(t);
+  const { s } = service(t, { deps: { xray: xrayWithVersions(t, {}) } });
   assert.deepEqual(await s.invoke('assets:download', 'tun2socks'), { ok: false, error: 'unknown component: tun2socks' });
   const ok = await s.invoke('assets:download', 'xray');
   assert.equal(ok.ok, true);
   assert.deepEqual(ok.files, ['xray']);
+});
+
+/** The real manager over an empty folder, answering `version` from a table: no core file is asked. */
+function xrayWithVersions(t, versions) {
+  const x = new XrayManager({ dataDir: tmpDir(t), extraBinDirs: [], onLog: () => {} });
+  x.version = async (id) => versions[id] || '';
+  return x;
+}
+
+test('assets:download (Update) leaves a core picked by hand above the tested version as it is; an older or unreadable one is updated (upstream D-048)', async (t) => {
+  const got = [];
+  const downloader = fakeDownloader({ download: async (id) => { got.push(id); return { files: [id] }; } });
+  const { s } = service(t, { deps: { downloader, xray: xrayWithVersions(t, { 'xray-pattn': '99.1.1', xray: '26.3.27' }) } });
+  const kept = await s.invoke('assets:download', 'xray-pattn');
+  assert.equal(kept.ok, false);
+  assert.equal(kept.kept, true);
+  assert.match(kept.error, new RegExp(`Xray-PattN 99\\.1\\.1 is newer than ${SUGGESTED['xray-pattn'].replace(/\./g, '\\.')}`));
+  assert.ok(kept.assets && kept.engines, 'the page still gets the state');
+  assert.deepEqual(got, [], 'nothing was downloaded');
+  assert.equal((await s.invoke('assets:download', 'xray')).ok, true, 'an older core is moved up to the tested one');
+  assert.equal((await s.invoke('assets:download', 'geo')).ok, true);
+  assert.deepEqual(got, ['xray', 'geo']);
+  const logged = (await s.invoke('log:get')).map(l => l.line);
+  assert.ok(logged.some(l => /Update leaves it as it is/.test(l)));
+});
+
+test('configs: a record an older version kept in the flat form is read nested (upstream\'s migrateStoredServer), the file is left as it was', async (t) => {
+  const dataDir = tmpDir(t);
+  const flat = Object.assign({}, F.VLESS_WS_TLS, { source: 'json', outbound: Object.assign({}, F.VLESS_WS_TLS.outbound, { settings: { address: 'a.example.com', port: 443, id: 'uuid-a', encryption: 'none', flow: '' } }) });
+  const file = path.join(dataDir, 'store.json');
+  fs.writeFileSync(file, JSON.stringify({ servers: [flat], settings: {} }));
+  const before = fs.readFileSync(file, 'utf8');
+  const { s } = service(t, { dataDir });
+  const [rec] = await s.invoke('configs:list');
+  assert.deepEqual(rec.outbound.settings, F.VLESS_WS_TLS.outbound.settings);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
 });
 
 test('app:checkUpdate says newer or not, with the release page — it never downloads', async (t) => {

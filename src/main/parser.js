@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { isIP } = require('net');
 // JSON configs (an Xray config, an array of them, sing-box): read before any link
 const { importJson, applyJsonEdits, jsonEditFields } = require('./jsonImport');
+const { nestOutbound } = require('./coreCompat');
 // the editor's field table — the window draws it, this reads and writes through it
 const SF = require('../renderer/serverFields');
 
@@ -309,10 +310,13 @@ function parseVless(link) {
   const q = parseQuery(qIdx === -1 ? '' : main.slice(qIdx + 1));
 
   const atIdx = beforeQ.lastIndexOf('@');
+  // no `@`: the whole of it read as the host, and an empty user id the core
+  // refuses at load — the whole config, over one line (Android refuses it too)
+  if (atIdx === -1) throw linkError('VLESS: the user id is missing (uuid@host:port)', 'imp.vlessNoId');
   const uuid = beforeQ.slice(0, atIdx);
   const hostPort = beforeQ.slice(atIdx + 1);
   const [address, portStr] = splitHostPort(hostPort);
-  const port = parseInt(portStr, 10) || 443;
+  const port = portOf(portStr, 443);
 
   const stream = buildStreamSettings(q);
 
@@ -351,7 +355,7 @@ function parseVmess(link) {
   try { v = JSON.parse(json); } catch { throw new Error('VMess: invalid base64/JSON'); }
 
   const address = v.add;
-  const port = parseInt(v.port, 10) || 443;
+  const port = portOf(v.port, 443);
   const net = (v.net || 'tcp').toLowerCase();
   const security = (v.tls || 'none').toLowerCase() === 'tls' ? 'tls' : (v.tls || 'none');
 
@@ -422,9 +426,11 @@ function parseTrojan(link) {
   const q = parseQuery(qIdx === -1 ? '' : main.slice(qIdx + 1));
 
   const atIdx = beforeQ.lastIndexOf('@');
+  // no `@`: no password to send (see VLESS above)
+  if (atIdx === -1) throw linkError('Trojan: the password is missing (password@host:port)', 'imp.trojanNoPassword');
   const password = safeDecodeURIComponent(beforeQ.slice(0, atIdx));
   const [address, portStr] = splitHostPort(beforeQ.slice(atIdx + 1));
-  const port = parseInt(portStr, 10) || 443;
+  const port = portOf(portStr, 443);
 
   if (!q.security) q.security = 'tls'; // trojan defaults to tls
   const stream = buildStreamSettings(q);
@@ -489,7 +495,7 @@ function parseShadowsocks(link) {
     password = userInfo.slice(ci + 1);
     [address, port] = splitHostPort(hostPart);
   }
-  port = parseInt(port, 10) || 443;
+  port = portOf(port, 443);
 
   const outbound = {
     protocol: 'shadowsocks',
@@ -575,7 +581,7 @@ function parseHysteria2(link) {
   const auth = atIdx === -1 ? String(q.auth || '') : safeDecodeURIComponent(beforeQ.slice(0, atIdx));
   const [address, portSpec] = splitHostPort(atIdx === -1 ? beforeQ : beforeQ.slice(atIdx + 1));
   const spec = String(portSpec || '').trim();
-  const port = parseInt(spec, 10) || 443;
+  const port = portOf(spec, 443);
   const hop = hopPorts(q.mport || q.ports || (/[,-]/.test(spec) ? spec : ''));
   const srv = mkServer(name || address, 'hysteria2', address, port, link,
     buildHysteria2Outbound(Object.assign({}, q, { address, port, auth, mport: hop })));
@@ -773,7 +779,7 @@ function splitProxyLink(link, scheme) {
   const atIdx = beforeQ.lastIndexOf('@');
   const [address, portStr] = splitHostPort(atIdx === -1 ? beforeQ : beforeQ.slice(atIdx + 1));
   if (!address) throw new Error(`${scheme.replace('://', '')}: no server address in the link`);
-  return { name, userinfo: atIdx === -1 ? '' : beforeQ.slice(0, atIdx), address, port: parseInt(portStr, 10) || 443, q };
+  return { name, userinfo: atIdx === -1 ? '' : beforeQ.slice(0, atIdx), address, port: portOf(portStr, 443), q };
 }
 
 function parseTuic(link) {
@@ -869,7 +875,7 @@ function buildProxyOutbound(proto, address, port, user, pass) {
  * The userinfo is either a standard-alphabet base64 blob (which may contain '/')
  * or a plain `user:pass`; the host never contains a '/', so a subscription URL
  * with an '@' in its path still fails to match.
- * (Kept in sync with the copy in src/renderer/app.js smartImport.)
+ * (Kept in sync with the copy in src/renderer/serversPage.js smartImport.)
  */
 const HTTP_PROXY_LINK = /^http:\/\/(?:(?:[A-Za-z0-9+/=]+|[^/?#\s@]+)@)?[^/?#\s@]+:\d{1,5}(?:#\S*)?$/i;
 function isHttpProxyLink(s) { return HTTP_PROXY_LINK.test(String(s || '').trim()); }
@@ -917,7 +923,7 @@ function parseProxyLink(link, proto) {
       [address, portStr] = splitHostPort(main);
     }
   }
-  const port = parseInt(portStr, 10) || (proto === 'http' ? 8080 : 1080);
+  const port = portOf(portStr, proto === 'http' ? 8080 : 1080);
   const outbound = buildProxyOutbound(proto, address, port, safeDecodeURIComponent(user), safeDecodeURIComponent(pass));
   return mkServer(name || address, proto, address, port, link, outbound);
 }
@@ -1111,7 +1117,7 @@ function parseWireguard(link) {
   const privateKey = safeDecodeURIComponent(atIdx === -1 ? '' : beforeQ.slice(0, atIdx));
   const hostPort = atIdx === -1 ? beforeQ : beforeQ.slice(atIdx + 1);
   const [address, portStr] = splitHostPort(hostPort);
-  const port = parseInt(portStr, 10) || 51820;
+  const port = portOf(portStr, 51820);
 
   const outbound = buildWireguardOutbound({
     privateKey,
@@ -1624,7 +1630,7 @@ function formText(k, v) {
 }
 
 /**
- * A record's fields as the edit form shows and writes them (app.js
+ * A record's fields as the edit form shows and writes them (serverEditor.js
  * readServerFields / #editSave), in applyServerEdits' own names — so a
  * value read here can be handed straight back to it.
  */
@@ -1845,6 +1851,32 @@ function rebuildStream(ob, f) {
 }
 
 /* ------------------------------ helpers ------------------------------ */
+
+/**
+ * A link refused by name, with what the window needs to say it in the user's
+ * language (plan 06 I7): parseMany carries `key` and `vars` beside the
+ * English `error` — an i18n key (i18n.js) and what fills its `{…}`.
+ */
+function linkError(message, key, vars) {
+  return Object.assign(new Error(message), { key, vars: vars || {} });
+}
+
+/**
+ * The port a link names — its leading digits, as parseInt reads "2053/" —
+ * else `def`. Past 65535 (or too long to be a number) the link is refused,
+ * naming the port: written as it was, the core refused the whole config at
+ * load — every server of a group, a pool or a profile with it — over one line
+ * of a subscription (plan 06 I7; Android's LinkParser.portOf, word for word).
+ */
+function portOf(s, def) {
+  const m = /^\s*(\d+)/.exec(String(s == null ? '' : s));
+  if (!m) return def;
+  const n = m[1].replace(/^0+/, '') || '0';
+  if (n.length > 5 || parseInt(n, 10) > 65535) throw linkError(`port ${m[1]} is out of range (1–65535)`, 'imp.badPort', { port: m[1] });
+  const v = parseInt(n, 10);
+  return v > 0 ? v : def;
+}
+
 function splitHostPort(hp) {
   // supports [ipv6]:port and host:port
   if (hp.startsWith('[')) {
@@ -2002,7 +2034,8 @@ function parseMany(text) {
         servers.push(parseLink(line));
         for (const k of unreadLinkKeys(line)) unread[k] = (unread[k] || 0) + 1;
       } catch (e) {
-        errors.push({ line, error: e.message });
+        // a refusal by name (linkError) carries its i18n key: the window says it in the user's language
+        errors.push(Object.assign({ line, error: e.message }, e && e.key ? { key: e.key, vars: e.vars || {} } : {}));
       }
       continue;
     }
@@ -2327,6 +2360,10 @@ function repairWgEndpoint(server) {
  *    one fragment covering the whole range.)
  *  - a WireGuard `peer.endpoint` overwritten with the interface address by the
  *    edit form. See repairWgEndpoint().
+ *  - a JSON server's outbound (and the helpers beside it) kept in the FLAT form
+ *    its config wrote (`settings.address`, `settings.multiplex`): up to v1.48.0
+ *    an import kept it verbatim, and only some readers knew that form. Records
+ *    are nested (jsonImport.js says why); coreCompat.nestOutbound converts.
  *
  * store.json is a plain file the user can hand-edit, so every step here is
  * shape-checked and nothing throws. A mask carrying BOTH forms was never
@@ -2341,9 +2378,12 @@ function migrateStoredServer(server) {
   const fm = isPlainObject(st) ? pluralFinalMask(st.finalmask) : null;
   const wg = repairWgEndpoint(server);
   const dnsFix = repairWgDnsFields(server);
-  if (!dropFakeSni && !fm && !wg && !dnsFix) return server;
+  const nested = nestOutbound(ob);
+  const extras = Array.isArray(server.extraOutbounds) ? server.extraOutbounds.map(nestOutbound) : null;
+  const extrasFix = !!extras && extras.some((h, i) => h !== server.extraOutbounds[i]);
+  if (!dropFakeSni && !fm && !wg && !dnsFix && nested === ob && !extrasFix) return server;
 
-  const outbound = Object.assign({}, ob);
+  const outbound = Object.assign({}, nested);
   if (dropFakeSni) delete outbound._fakesni;
   if (fm) outbound.streamSettings = Object.assign({}, st, { finalmask: fm });
   if (wg) {
@@ -2355,7 +2395,7 @@ function migrateStoredServer(server) {
       outbound.settings = Object.assign({}, wgSt, { peers });
     }
   }
-  const out = Object.assign({}, server, wg ? { address: wg.host, port: wg.port } : null, { outbound });
+  const out = Object.assign({}, server, wg ? { address: wg.host, port: wg.port } : null, { outbound }, extrasFix ? { extraOutbounds: extras } : null);
   if (dnsFix) {
     delete out.dns; delete out.dnsDomains;
     if (dnsFix.dns.length) out.dns = dnsFix.dns;
@@ -2365,7 +2405,7 @@ function migrateStoredServer(server) {
 }
 
 module.exports = {
-  parseLink, parseMany, unreadLinkKeys, unreadText, b64decode, isHttpProxyLink,
+  parseLink, parseMany, unreadLinkKeys, unreadText, LINK_KEYS, HARMLESS_LINK_KEYS, b64decode, isHttpProxyLink,
   buildStreamSettings, buildWireguardOutbound, makeWireguardServer, makeProxyServer, applyServerEdits, editFields, createServer,
   parseWireguardConf, isWireguardConf, splitDnsField, masqueServer,
   buildShareLink, migrateStoredServer, ssPluginOf

@@ -1,7 +1,9 @@
 'use strict';
 /**
- * Downloads the latest Xray-core release binary into ./bin for the current OS/arch.
- * Run with: npm run get-xray
+ * Downloads the Xray-core release this version of the app was tested with
+ * (SUGGESTED in src/main/coreVersions.js — the app's own choice,
+ * Downloader.defaultRelease: never a newer release, D-048) into ./bin for the
+ * current OS/arch. Run with: npm run get-xray
  *
  * No external deps — uses Node's https + the built-in zip extraction via PowerShell
  * (Windows) or `unzip` (mac/linux).
@@ -12,9 +14,9 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { execFileSync } = require('child_process');
+const { Downloader } = require('../src/main/downloader');
 
 const BIN_DIR = path.join(__dirname, '..', 'bin');
-const API = 'https://api.github.com/repos/XTLS/Xray-core/releases/latest';
 
 function getJSON(url) {
   return new Promise((resolve, reject) => {
@@ -42,13 +44,14 @@ function download(url, dest) {
   });
 }
 
-function assetName() {
-  const plat = os.platform();
-  const arch = os.arch();
-  if (plat === 'win32') return arch === 'arm64' ? 'Xray-windows-arm64-v8a.zip' : 'Xray-windows-64.zip';
-  if (plat === 'darwin') return arch === 'arm64' ? 'Xray-macos-arm64-v8a.zip' : 'Xray-macos-64.zip';
-  // linux
-  return arch === 'arm64' ? 'Xray-linux-arm64-v8a.zip' : 'Xray-linux-64.zip';
+/**
+ * The release asset for this machine: the app's own map (Downloader.xrayAssetName),
+ * so a 32-bit ARM server gets Xray-linux-arm32-v7a.zip. This script had its own
+ * two-way map, and install.sh (which accepts armv7l) installed the x86-64 core
+ * on such a server (KI-067; plan 07 of the 2026-12-03 audit, B6).
+ */
+function assetName(plat = os.platform(), arch = os.arch()) {
+  return Downloader.prototype.xrayAssetName(plat, arch);
 }
 
 function unzip(zipPath, destDir) {
@@ -62,11 +65,12 @@ function unzip(zipPath, destDir) {
   }
 }
 
-(async () => {
+async function main() {
   try {
     fs.mkdirSync(BIN_DIR, { recursive: true });
-    console.log('Fetching latest Xray-core release info…');
-    const rel = await getJSON(API);
+    console.log('Fetching Xray-core release info…');
+    // the release the app itself would install: the suggested one, asked by its tag
+    const rel = await new Downloader({ destDir: BIN_DIR, fetchJSON: getJSON, onLog: (line) => console.log(line) }).defaultRelease('xray');
     const want = assetName();
     const asset = (rel.assets || []).find(a => a.name === want);
     if (!asset) {
@@ -91,4 +95,9 @@ function unzip(zipPath, destDir) {
     console.error('You can manually download from https://github.com/XTLS/Xray-core/releases and place xray(.exe) in', BIN_DIR);
     process.exit(1);
   }
-})();
+}
+
+// run as a script (npm run get-xray, install.sh); required by a test, it only lends assetName
+if (require.main === module) main();
+
+module.exports = { assetName };

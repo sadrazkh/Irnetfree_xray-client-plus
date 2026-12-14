@@ -75,7 +75,14 @@ function sync(refArg) {
   const remote = manifest.remote || 'upstream';
   const remotes = git(['remote']).split(/\r?\n/);
   if (!remotes.includes(remote)) git(['remote', 'add', remote, manifest.url]);
-  git(['fetch', '--quiet', '--tags', remote]);
+  // Upstream's history was rewritten once (2026-11-08): a clone that still has the old v* tags gets
+  // "would clobber existing tag" from --tags. The branches and the new tags still arrive with a plain
+  // fetch, so a ref like upstream/release/vX.Y.Z or a commit keeps working; the old tags stay as they are.
+  try { git(['fetch', '--quiet', '--tags', remote], { stdio: ['ignore', 'pipe', 'pipe'] }); }
+  catch (e) {
+    console.log('fetch --tags failed (local tags differ from the remote\'s); fetching without it');
+    git(['fetch', '--quiet', remote]);
+  }
   const ref = refArg || newestTag(remote);
   const commit = git(['rev-parse', '--verify', `${ref}^{commit}`]);
   const files = Object.keys(manifest.files);

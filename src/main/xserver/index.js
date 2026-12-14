@@ -120,11 +120,14 @@ function createXServer(ctx, deps = {}) {
       } catch (e) { return { error: e.message }; }
     },
 
-    'xserver:preview': () => {
+    'xserver:preview': async () => {
       const model = getModel();
       const st = core.status();
       const live = st.apiPort && (st.state === 'running' || st.state === 'starting');
-      return { config: X.buildServerConfig(model, { apiPort: live ? st.apiPort : PREVIEW_API_PORT, servers: ctx.getServers(), geoAvailable: geoAvailable() }) };
+      let config = X.buildServerConfig(model, { apiPort: live ? st.apiPort : PREVIEW_API_PORT, servers: ctx.getServers(), geoAvailable: geoAvailable() });
+      // what the installed core is given: its version's outbound form (coreCompat.js), as start() writes it
+      try { config = await ctx.xray.forCore(config, model.engine); } catch { /* no core to ask: the model's own form */ }
+      return { config };
     },
 
     /**
@@ -146,8 +149,8 @@ function createXServer(ctx, deps = {}) {
 
     /**
      * The core the server runs on: what is installed and — when asked — the
-     * version a download installs (GitHub's latest stable, or the app's suggested
-     * one when newer). Any other version is the core picker's (upstream's
+     * version a download installs (the app's suggested one, the version it was
+     * tested with: upstream's downloader, D-048 there). Any other version is the core picker's (upstream's
      * Settings → Required files), which the tab opens.
      */
     'xserver:coreInfo': async (arg) => {

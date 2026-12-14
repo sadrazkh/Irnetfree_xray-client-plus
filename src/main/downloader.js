@@ -27,6 +27,7 @@ const os = require('os');
 const { execFile, execFileSync } = require('child_process');
 const { engine, engineExe } = require('./engines');
 const { versionNumber, cmpVersion } = require('./assetUpdater');
+const { psQuote } = require('./tunPlatform');
 const { CORE_IDS, CORE_NAMES, SUGGESTED, TAG_RE, STABLE_COUNT, PRERELEASE_COUNT, fullVersion, isPrerelease } = require('./coreVersions');
 
 const GEO_BASE = 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download';
@@ -192,8 +193,7 @@ function downloadFile(url, dest, onProgress, opts = {}) {
 
 /** Unpack a release archive into `dir`: .zip, or .tar.gz (sing-box off Windows). */
 function extractArchive(archive, dir) {
-  if (/\.zip$/i.test(archive)) unzip(archive, dir);
-  else untar(archive, dir);
+  return /\.zip$/i.test(archive) ? unzip(archive, dir) : untar(archive, dir);
 }
 
 /**
@@ -254,19 +254,46 @@ function tmpDir(tag) {
   return d;
 }
 
-function unzip(zipPath, destDir) {
-  if (os.platform() === 'win32') {
-    execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-      `Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${destDir}' -Force`],
-      { windowsHide: true });
-  } else {
-    execFileSync('unzip', ['-o', zipPath, '-d', destDir], { stdio: 'ignore' });
-  }
+/** How long an extraction may take: a core's archive is tens of MB, Expand-Archive is slow, a hung one must still end. */
+const EXTRACT_TIMEOUT_MS = 180000;
+
+/** execFile as a promise that rejects with what the command said. */
+function runFile(cmd, args, opts) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, opts, (err, stdout, stderr) => {
+      if (err) return reject(new Error(String(stderr || err.message || err).trim() || `${cmd} failed`));
+      resolve(String(stdout || ''));
+    });
+  });
 }
 
-/** Extract a .tar.gz (used by sing-box's non-Windows releases). */
-function untar(tgzPath, destDir) {
-  execFileSync('tar', ['-xzf', tgzPath, '-C', destDir], { stdio: 'ignore' });
+/**
+ * The argv of the Windows extraction. Both paths are PowerShell-quoted
+ * (tunPlatform.psQuote): the temp dir carries the Windows user name, and a
+ * name with an apostrophe ended the old literal early — a broken command, or
+ * worse, a command of the name's making.
+ */
+function expandArchiveArgs(zipPath, destDir) {
+  return ['-NoProfile', '-NonInteractive', '-Command',
+    `Expand-Archive -LiteralPath ${psQuote(zipPath)} -DestinationPath ${psQuote(destDir)} -Force`];
+}
+
+/**
+ * Unpack a .zip into `destDir`. Asynchronous (plan 02 W11): the synchronous
+ * call froze the whole app — window, tray, the live connection's stats — for
+ * the extraction, on a manual install and on the weekly auto-update alike.
+ * `run` is the runner (injected by the tests), `platform` the OS.
+ */
+function unzip(zipPath, destDir, { run = runFile, platform = os.platform() } = {}) {
+  if (platform === 'win32') {
+    return run('powershell', expandArchiveArgs(zipPath, destDir), { windowsHide: true, timeout: EXTRACT_TIMEOUT_MS }).then(() => {});
+  }
+  return run('unzip', ['-o', zipPath, '-d', destDir], { timeout: EXTRACT_TIMEOUT_MS }).then(() => {});
+}
+
+/** Extract a .tar.gz (used by sing-box's non-Windows releases). Asynchronous, as unzip. */
+function untar(tgzPath, destDir, { run = runFile } = {}) {
+  return run('tar', ['-xzf', tgzPath, '-C', destDir], { timeout: EXTRACT_TIMEOUT_MS }).then(() => {});
 }
 
 /** Recursively find the first file whose basename matches (case-insensitive). */
@@ -386,25 +413,33 @@ class Downloader {
 
   /**
    * The release a plain download installs — the first install, the Update
-   * button, the weekly updater: GitHub's latest stable, unless this release's
-   * suggested version (coreVersions.js SUGGESTED) is newer. XTLS has marked
-   * every Xray after 26.3.27 a pre-release, so "latest stable" alone kept
-   * every new install on March's core. Never older than the latest stable; a
-   * suggested tag that cannot be fetched falls back to it.
+   * button, the weekly updater: this release's suggested version
+   * (coreVersions.js SUGGESTED), the one the app was tested with — and never
+   * a newer one (D-048). Up to v1.48.0 it was "GitHub's latest stable, or the
+   * suggested one when newer": Xray-PattN 26.11.30 removed the outbound format
+   * the app wrote, and Update installed a core that refused every config.
+   * A suggested tag that cannot be fetched falls back to the latest stable only
+   * when that is not newer than the suggested version; otherwise nothing is
+   * installed and the error says where a version is chosen by hand.
    */
   async defaultRelease(id) {
-    const latest = await this.fetchJSON(id === 'sing-box' ? SINGBOX_LATEST : Downloader.releaseApiUrl(id));
     const suggested = SUGGESTED[id];
-    const have = versionNumber(latest && latest.tag_name);
-    if (!suggested || (have && cmpVersion(suggested, have) <= 0)) return latest;
+    const latestUrl = id === 'sing-box' ? SINGBOX_LATEST : Downloader.releaseApiUrl(id);
+    if (!suggested) return this.fetchJSON(latestUrl);
+    let why;
     try {
       const rel = await this.fetchJSON(`${Downloader.releasesUrl(id)}/tags/v${suggested}`);
       if (rel && Array.isArray(rel.assets)) return rel;
-      throw new Error('no release v' + suggested);
-    } catch (e) {
-      this.log(`${CORE_NAMES[id]} ${suggested} could not be fetched (${e.message}) — installing ${latest.tag_name} instead`, 'warn');
+      why = 'no release v' + suggested;
+    } catch (e) { why = (e && e.message) || String(e); }
+    const name = CORE_NAMES[id] || id;
+    const latest = await this.fetchJSON(latestUrl);
+    const have = versionNumber(latest && latest.tag_name);
+    if (have && cmpVersion(have, suggested) <= 0) {
+      this.log(`${name} ${suggested} could not be fetched (${why}) — installing ${latest.tag_name} instead`, 'warn');
       return latest;
     }
+    throw new Error(`${name} ${suggested} could not be fetched (${why}), and the latest release (${(latest && latest.tag_name) || '?'}) is newer than the one this version of the app was tested with — nothing installed. Try again, or choose a version under Required files`);
   }
 
   /** Regex matching a platform's sing-box release asset (version varies). */
@@ -426,7 +461,7 @@ class Downloader {
     this.log(`Downloading ${asset.name} (${rel.tag_name})…`);
     await downloadFile(asset.browser_download_url, archive, (p) => this.onProgress('sing-box', p));
     this.log('Extracting sing-box…');
-    if (/\.zip$/i.test(asset.name)) unzip(archive, work); else untar(archive, work);
+    await extractArchive(archive, work);
     const exeName = os.platform() === 'win32' ? 'sing-box.exe' : 'sing-box';
     const exe = findFile(work, exeName);
     if (!exe) throw new Error('sing-box binary not found in archive');
@@ -454,7 +489,7 @@ class Downloader {
     this.log(`Downloading ${want} (${eng.label} ${rel.tag_name})…`);
     await downloadFile(asset.browser_download_url, zip, (p) => this.onProgress(engineId, p));
     this.log(`Extracting ${eng.label}…`);
-    unzip(zip, work);
+    await unzip(zip, work);
     const inArchive = os.platform() === 'win32' ? 'xray.exe' : 'xray';   // upstream's name inside the zip
     const exe = findFile(work, inArchive);
     if (!exe) throw new Error('xray binary not found in archive');
@@ -471,16 +506,18 @@ class Downloader {
 
   /**
    * The version a download of an engine installs (defaultRelease's choice),
-   * without a leading v — for the weekly check (assetUpdater.js): GitHub's
-   * latest stable, or the suggested version when that is newer. So the weekly
-   * updater moves an Xray 26.3.27 to the suggested one; a newer one installed
-   * (a version the user picked) it leaves alone, as it always did.
+   * without a leading v — for the weekly check (assetUpdater.js): the
+   * suggested version, whatever GitHub calls latest (D-048) — asked of nobody.
+   * So the weekly updater moves an older core to the suggested one and stops
+   * there; a newer one installed (a version the user picked) it leaves alone,
+   * as it always did. Only something with no suggested version is asked of
+   * GitHub.
    */
   async latestVersion(engineId) {
-    const rel = await this.fetchJSON(engineId === 'sing-box' ? SINGBOX_LATEST : Downloader.releaseApiUrl(engineId));
-    const latest = String((rel && rel.tag_name) || '').replace(/^v/i, '').trim();
     const suggested = SUGGESTED[engineId];
-    return suggested && (!versionNumber(latest) || cmpVersion(suggested, versionNumber(latest)) > 0) ? suggested : latest;
+    if (suggested) return suggested;
+    const rel = await this.fetchJSON(engineId === 'sing-box' ? SINGBOX_LATEST : Downloader.releaseApiUrl(engineId));
+    return String((rel && rel.tag_name) || '').replace(/^v/i, '').trim();
   }
 
   /* ----------------------------- the version picker ----------------------------- */
@@ -704,7 +741,7 @@ class Downloader {
     this.log(`Downloading ${want} (${rel.tag_name})…`);
     await downloadFile(asset.browser_download_url, zip, (p) => this.onProgress('tun2socks', p));
     this.log('Extracting tun2socks…');
-    unzip(zip, work);
+    await unzip(zip, work);
     const exeName = os.platform() === 'win32' ? '.exe' : '';
     // archive names the binary like tun2socks-windows-amd64.exe
     let exe = findFile(work, this.tun2socksAssetName().replace('.zip', exeName));
@@ -722,7 +759,7 @@ class Downloader {
     const zip = path.join(work, 'wintun.zip');
     this.log('Downloading wintun.dll…');
     await downloadFile(WINTUN_URL, zip, (p) => this.onProgress('wintun', p));
-    unzip(zip, work);
+    await unzip(zip, work);
     const archDir = os.arch() === 'arm64' ? 'arm64' : 'amd64';
     let dll = findFile(path.join(work, 'wintun', 'bin', archDir), 'wintun.dll');
     if (!dll) dll = findFile(work, 'wintun.dll');
@@ -784,4 +821,4 @@ class Downloader {
   cleanup(dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} }
 }
 
-module.exports = { Downloader, downloadFile, fetchJSON, runVersion, RELEASES_TTL_MS, RELEASES_PER_PAGE, RELEASES_MAX_PAGES };
+module.exports = { Downloader, downloadFile, fetchJSON, runVersion, RELEASES_TTL_MS, RELEASES_PER_PAGE, RELEASES_MAX_PAGES, unzip, untar, expandArchiveArgs };

@@ -59,7 +59,7 @@ CI proof that exists: `npm test` on Windows, macOS and Linux with Node 22; on Li
 
 | Feature | Status | Evidence (V) and reason |
 |---|---|---|
-| Verbatim upstream sync | Done | `scripts/sync-upstream.js`; 41 of 41 hashes match (recomputed for this baseline) |
+| Verbatim upstream sync | Done | `scripts/sync-upstream.js`; 47 of 47 hashes match at upstream v1.48.1 (`tests/plusShell.test.js`, run 2026-12-14) |
 | Test guard against touching the machine | Done | `tests/noNetwork.preload.js` |
 | CI tests and core gates | Done | `.github/workflows/test.yml` |
 | Release pipeline | **Partial** | `release.yml` builds and publishes, but runs no tests or core gates (KI-02) |

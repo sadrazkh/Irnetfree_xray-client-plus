@@ -292,12 +292,20 @@ class ServerCore {
     if (!bin) return this._fail('core binary not found');
     this.engine = id;
 
+    // The file the core reads is in the form of THIS core's version (coreCompat.js, through
+    // xrayManager.forCore: the version is asked of the binary once and cached): the exits'
+    // outbounds are flat from 25.10.15, their Mux is settings.multiplex from 26.11.24. Xray-PattN
+    // 26.11.30+ refuses the nested form; validate() above tested the same adapted config.
+    let run;
+    try { run = await this.xray.forCore(config, id); } catch (e) { return this._fail('cannot adapt the config to the core: ' + ((e && e.message) || String(e))); }
+    if (gen !== this.gen) return bailed();
+
     let cfgPath;
     try {
       const dir = path.join(this.dataDir, 'xserver');
       fs.mkdirSync(dir, { recursive: true });
       cfgPath = path.join(dir, 'config.json');
-      fs.writeFileSync(cfgPath, JSON.stringify(config, null, 2), 'utf8');
+      fs.writeFileSync(cfgPath, JSON.stringify(run, null, 2), 'utf8');
     } catch (e) { return this._fail('cannot write the config: ' + e.message); }
 
     let proc;

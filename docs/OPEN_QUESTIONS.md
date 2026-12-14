@@ -12,7 +12,7 @@ Ranked by how much the answer changes the docs or the risk. The first ten are th
 | OQ-1 | Has the packaged app been launched on real Windows, macOS and Linux, and which versions? | CI builds but never launches it, and tests stub Electron. Those rows stay Partial until you say |
 | OQ-2 | Has the Server tab served real clients from a public server, and has the reverse proxy worked across a real NAT? | Only loopback proof exists |
 | OQ-3 | Should a tag build be blocked by the tests and core gates? | `release.yml` has neither (KI-02) |
-| OQ-4 | How often should Plus sync, and to which upstream version next? | Pinned at `v1.41.0` since 2026-11-01. No stated policy |
+| OQ-4 | How often should Plus sync, and to which upstream version next? | Synced to `v1.48.1` on 2026-12-14 (before that `v1.41.0` since 2026-11-01). No stated policy |
 | OQ-5 | Is exposing the headless panel to a network supported, or only `ssh -L`? Should `--no-auth` on a public bind exist? | Plain HTTP, token in the URL (KI-03, KI-04) |
 | OQ-6 | Which protocols have you actually scanned against real servers? | MASQUE, WARP, Hysteria2, WireGuard and ECH are proven only as configs the core accepts |
 | OQ-7 | Should the firewall button be able to remove a rule, or remove it with the inbound? | Rules are left behind now (KI-01) |

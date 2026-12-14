@@ -17,7 +17,10 @@
 const net = require('net');
 const { buildDnsPlan, DNS_TAG } = require('./dnsBuilder');
 const { normalizePin } = require('./certPin');
-const { planServers, isSingboxOnly, singboxOnlyError } = require('./engineChoice');
+const { planServers, planRecords, isSingboxOnly, singboxOnlyError } = require('./engineChoice');
+const { spoofsSni, sniSpoofError } = require('./sniSpoof');
+const { sniffExcludedIps, normalizeDomains, namesDecide, quicFallbackRules } = require('./sniffRules');
+const { cutHellos } = require('./helloCut');
 const { MUX, muxEligible } = require('./mux');
 const { effectiveVia, advancedTargets } = require('./routingProfiles');
 const { masqueHttpOf } = require('../renderer/serverFields');
@@ -29,6 +32,9 @@ const { isOn: moduleOn } = require('../renderer/modules');
 const lanUsers = require('../modules/lanUsers/xray');
 // per-app configs under the sing-box TUN: a loopback inbound per app's config (main.js builds `appRoutes`)
 const appTargets = require('./tunAppTargets');
+const { applyDirectPorts } = require('./directPorts');
+// what a core can read of an IP or port rule's values (plan 06 O5; RuleValues.kt is its Android twin)
+const RuleValues = require('../renderer/ruleValues');
 
 /**
  * Private / reserved IPv4+IPv6 ranges. Used INSTEAD of `geoip:private` so that
@@ -129,6 +135,15 @@ function wgTargetStrategy(o) {
  * Alone it runs on sing-box (main.js / service.js buildActive), so here it is
  * either missing that core or inside a chain, a group, a routing rule or the pool.
  */
+/**
+ * A server asking for SNI spoof runs on sing-box, alone (main.js, service.js): in a chain, a group, advanced
+ * routing or the pool its spoof would be lost, so such a plan is refused by name, never run without it (sniSpoof.js).
+ */
+function refuseSniSpoof(plan, s) {
+  const hit = planServers(plan).find((srv) => spoofsSni(srv, s));
+  if (hit) throw new Error(sniSpoofError(hit, 'plan', s.lang));
+}
+
 function refuseSingboxOnly(plan, s) {
   const alone = plan.mode === 'single' && !isGroupRecord(plan.server);
   const hit = planServers(plan).find(isSingboxOnly);
@@ -321,11 +336,58 @@ function wgEndpointHosts(planArg) {
       out.push(ep.host);
     }
   });
-  if (plan.server) visit(plan.server);
-  for (const s of plan.chain || []) visit(s);
-  for (const s of Object.values(plan.serversById || {})) visit(s);
-  for (const list of Object.values(plan.chainsById || {})) for (const s of list || []) visit(s);
+  for (const rec of dialledRecords(plan)) visit(rec);
   return out;
+}
+
+/**
+ * The records a plan dials: engineChoice.planRecords (a single server, a
+ * chain's hops, every target of a pool, every target and base of an advanced
+ * plan) and a pool's primary when no entry names it. Not every record the plan
+ * carries: a pool's or a profile's serversById holds every server the user has,
+ * and walking it resolved every named WireGuard endpoint of the store at each
+ * connect (Android plan 04 C2, KI-060). A bag of records with no entries
+ * ({ mode: 'pool', serversById, chainsById }: tunAppTargets, lanUsers) is every
+ * record in it, as before.
+ */
+function dialledRecords(planArg) {
+  const plan = normalizePlan(planArg);
+  if (plan.mode === 'pool' && !Array.isArray(plan.entries)) {
+    const out = Object.values(plan.serversById || {});
+    for (const list of Object.values(plan.chainsById || {})) out.push(...(list || []));
+    return out;
+  }
+  const out = planRecords(plan).slice();
+  if (plan.mode === 'pool' && plan.primary && !plan.entries.some((e) => e && e.target === plan.primary)) {
+    out.push(...planRecords(Object.assign({}, plan, { entries: [{ target: plan.primary }] })));
+  }
+  return out;
+}
+
+/**
+ * What this connect resolved that the tunnel's bypass must hold: only what the core dials by itself. Every stored
+ * WireGuard's endpoint is resolved (wgEndpointHosts walks them all), but one that rides a base, or that no rule uses, is
+ * dialled by nothing here. Left out of the tunnel, every site on its address leaves outside the VPN, whatever the rules
+ * say: a company's sites on the same machine as its WireGuard, and a device's own WireGuard behind a router.
+ * A WireGuard with a noise dialer (a freedom) still dials by itself.
+ */
+function pinnedEntryIps(config, entryAddrs, settings) {
+  const s = settings || {};
+  const direct = new Set(entryAddrs || []);
+  const map = s.wgEndpointIps || {};
+  const wg = Object.keys(map).filter((h) => direct.has(h)).map((h) => map[h]);
+  const outbounds = (config && config.outbounds) || [];
+  for (const o of outbounds) {
+    if (!o || o.protocol !== 'wireguard') continue;
+    const via = o.streamSettings && o.streamSettings.sockopt && o.streamSettings.sockopt.dialerProxy;
+    const hop = via ? outbounds.find((x) => x && x.tag === via) : null;
+    if (via && !(hop && hop.protocol === 'freedom')) continue;
+    for (const p of (o.settings && o.settings.peers) || []) {
+      const ep = splitEndpoint(p && p.endpoint);
+      if (ep && net.isIP(ep.host) && !wg.includes(ep.host)) wg.push(ep.host);
+    }
+  }
+  return [...wg, ...Object.values(s.entryHostIps || {}).flat()];
 }
 
 /**
@@ -1146,16 +1208,16 @@ function buildConfig(planArg, settings) {
 
   const plan = normalizePlan(planArg);
   refuseSingboxOnly(plan, s);
+  refuseSniSpoof(plan, s);
   const listen = s.allowLan ? '0.0.0.0' : '127.0.0.1';
-  const sniffing = s.enableSniffing
-    ? { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: false }
-    : { enabled: false };
 
   // Proxy pool: many local inbounds, each on its own port, each routed to its
   // own config/chain. Handled separately (its own inbound set).
-  if (plan.mode === 'pool') return buildPoolConfig(plan, s, listen, sniffing);
+  if (plan.mode === 'pool') return buildPoolConfig(plan, s, listen, sniffingFor(s, plan));
 
   let outbounds, rules, exitTag;
+  // the addresses the rules really written name by themselves (sniffingFor)
+  const ruleIps = [];
   // Every target the plan routes to, with its outbound tag — the resolver a
   // corporate WireGuard carries must be asked through THAT outbound.
   const targets = [];
@@ -1187,14 +1249,22 @@ function buildConfig(planArg, settings) {
       if (r.type === 'ip') {
         // drop geoip:* tokens when geo files are absent (xray would crash)
         if (!geo) vals = vals.filter(v => !/^geoip:/i.test(v));
+        // one value the core cannot read refuses the whole config: left out
+        // (ruleValues.js), said at connect (unreadableRuleNote) and in the editor
+        vals = RuleValues.usable('ip', vals);
         if (!vals.length) continue;
         field = 'ip'; value = vals;
       } else if (r.type === 'domain') {
         if (!geo) vals = vals.filter(v => !/^geosite:/i.test(v));
         if (!vals.length) continue;
-        field = 'domain'; value = vals;
+        field = 'domain'; value = normalizeDomains(vals);
+        // nothing a core can read: a rule with an empty field would make it refuse the whole config
+        if (!value.length) continue;
       } else if (r.type === 'port') {
-        field = 'port'; value = vals.join(',');
+        // the same for a port the core cannot read ("port": "" is refused as well)
+        const ports = RuleValues.usable('port', vals);
+        if (!ports.length) continue;
+        field = 'port'; value = ports.join(',');
       } else continue;
 
       // A rule to a target that no longer exists is left out: its traffic
@@ -1211,6 +1281,7 @@ function buildConfig(planArg, settings) {
       const rule = { type: 'field', outboundTag: reg.tagFor(r.target, via) };
       rule[field] = value;
       advRules.push(rule);
+      if (field === 'ip') ruleIps.push(...value);
       targets.push({ target: r.target, tag: rule.outboundTag });
     }
     const defTag = reg.tagFor(plan.def, defVia);
@@ -1239,6 +1310,7 @@ function buildConfig(planArg, settings) {
       ...advRules,
       { type: 'field', ip: PRIVATE_IPS.slice(), outboundTag: 'direct' },
       ...(useModeOf(s, plan) ? modeBypassRules(s.routingMode, geo) : []),
+      ...(s.enableSniffing && namesDecide(advRules, defTag) ? quicFallbackRules(defTag) : []),
       { type: 'field', port: '0-65535', outboundTag: defTag }
     ];
   } else {
@@ -1254,8 +1326,12 @@ function buildConfig(planArg, settings) {
     // custom rules go BEFORE the catch-all so they actually take effect
     const base = buildRoutingRules(s.routingMode, s.blockAds, geo);
     const tail = base.pop(); // the final port:0-65535 catch-all
-    rules = [...base, ...normalizeCustomRules(s.customRules, geo), tail];
+    const custom = normalizeCustomRules(s.customRules, geo);
+    for (const r of custom) if (r.ip) ruleIps.push(...r.ip);
+    rules = [...base, ...custom, ...(s.enableSniffing && namesDecide(custom, tail.outboundTag) ? quicFallbackRules(tail.outboundTag) : []), tail];
   }
+
+  const sniffing = sniffingFor(s, plan, ruleIps);
 
   // LAN users (src/modules/lanUsers/xray.js): each user's config as an outbound
   // here, beside the plan's, so every pass below reaches it too; their inbounds
@@ -1283,7 +1359,7 @@ function buildConfig(planArg, settings) {
 
   // groups: their members, balancers, rules (first of all) and health check —
   // less any member the app has set aside for not answering (groupEvict.js)
-  const grp = expandGroups(outbounds, s.groupSkip);
+  const grp = expandGroups(outbounds, s.groupSkip, s.groupProbeSeconds);
   outbounds = grp.outbounds;
   rules = [...grp.rules, ...rules];
 
@@ -1292,7 +1368,8 @@ function buildConfig(planArg, settings) {
   const hosts = pinEntryHosts(outbounds, s.entryHostIps, s.ipv6);
   // a split's download leg pinned like its upload; the split outbounds, for the per-link meter
   const mwSplit = mw ? finishSplit(outbounds) : null;
-  outbounds = applyEchOutbounds(applyFragments(outbounds));
+  // a path that reads names cannot read a hello cut into records (helloCut.js): the first thing to dial's own dialer
+  outbounds = applyEchOutbounds(applyFragments(s.cutHello ? cutHellos(outbounds) : outbounds));
   if (dropsUdpDirect(s)) echOverDoh(outbounds);
   bindDirectDials(outbounds, s.directInterface);
 
@@ -1330,6 +1407,8 @@ function buildConfig(planArg, settings) {
   if (lu) lanUsers.applyLanUsers(config, s.lanUsers, { tags: lu.tags, ruleAt: grp.rules.length + dnsPlan.rules.length, sniffing, exitTag, geo });
   // the apps' loopback inbounds and rules — in the same place, beside the users'
   if (pa) appTargets.applyAppRoutes(config, s.appRoutes, { tags: pa.tags, ruleAt: grp.rules.length + dnsPlan.rules.length, sniffing });
+  // the ports that leave outside the VPN (directPorts.js) — none: nothing changes
+  applyDirectPorts(config, s);
   // every TCP dial through a hop over a loopback socket — last, see relayHopDials
   relayHopDials(config, s.chainRelayPort);
   return withGroupTags(config, grp, mwSplit);
@@ -1400,6 +1479,8 @@ function targetCtx(s, plan, exitTag, outs, recs, shared) {
     // the user's traffic is blocked, never the owner's whole connection refused.
     unsafe: (rec) => {
       if (planServers({ mode: 'single', server: rec }).some(isSingboxOnly)) return true;
+      // a config asking for SNI spoof: only sing-box, alone, carries it — the user's traffic is blocked, never sent without it
+      if (planServers({ mode: 'single', server: rec }).some((x) => spoofsSni(x, s))) return true;
       const known = isGroupRecord(rec) ? (s.wgEndpointIps || {}) : wgIps;
       return wgEndpointHosts({ mode: 'single', server: rec }).some(h => !known[h]);
     }
@@ -1443,6 +1524,18 @@ function serversByTag(plan) {
 const GROUP_PROBE = { url: 'http://cp.cloudflare.com/', seconds: 10 };
 
 /**
+ * The intervals Settings offers for the health check (plan 06 O8, the owner's
+ * OQ-28, D-045): the default stays 10 s here and 30 s on Android, and the
+ * config with the default is byte for byte what it was. Anything else stored
+ * (a hand-edited store, a value from a newer version) is the default.
+ */
+const GROUP_PROBE_CHOICES = [10, 30, 60];
+function groupProbeSeconds(v) {
+  const n = Number(v);
+  return GROUP_PROBE_CHOICES.includes(n) ? n : GROUP_PROBE.seconds;
+}
+
+/**
  * Groups (groups.js): every outbound a group record became — a `loopback`
  * marked `_group`, tagged T wherever the plan put it (the selection, a rule's
  * target, a base, a chain's hop) — expanded into what the core runs:
@@ -1469,16 +1562,19 @@ const GROUP_PROBE = { url: 'http://cp.cloudflare.com/', seconds: 10 };
  * false for a group dialled through a hop and for a chain variant.
  * `skip`: the member keys (groupMemberKey) the app has set aside — left out,
  * unless that would leave the group empty.
+ * `probeSeconds`: the user's interval (Settings, `groupProbeSeconds`; one of
+ * GROUP_PROBE_CHOICES, else 10 s); a multi-internet group's own longer one
+ * still wins.
  * → { outbounds, rules, balancers, observatory | null, map }
  */
-function expandGroups(outbounds, skip) {
+function expandGroups(outbounds, skip, probeSeconds) {
   const skipped = new Set(Array.isArray(skip) ? skip : []);
   const out = [];
   const rules = [];
   const balancers = [];
   const subjects = [];
   const map = [];
-  let every = GROUP_PROBE.seconds;
+  let every = groupProbeSeconds(probeSeconds);
   const who = (m) => {
     const recs = Array.isArray(m.label) && m.label.length ? m.label : [m];
     const r = recs[0] || {};
@@ -1580,6 +1676,15 @@ function groupMemberKey(groupId, m) {
  * the core's user counters by name). Runs last, so no pass binds, pins or
  * fragments the relay's own dial. No port (a test config, an older caller):
  * nothing changes.
+ *
+ * A hop whose hello is cut behind another hop (helloCut.js, with the cut on
+ * only) dials a `dpi-*` freedom that dials the hop in front
+ * (applyFragments' `_cutBehind`). The freedom is that hop's own dial with the
+ * hello cut, nothing else: so it is the DIALER that moves onto the relay, to
+ * the hop in front, when everything dialling through it carries TCP alone —
+ * the hop's bytes then take the same loopback socket they would without the
+ * cut. Without the cut no dpi dialer has a dialerProxy, and nothing here
+ * changes.
  */
 const RELAY_IN = 'chain-relay';
 const RELAY_DIALS = new Set(['vless', 'vmess', 'trojan', 'http']);
@@ -1610,13 +1715,23 @@ function relayHopDials(config, port) {
   if (taken.has(port)) return config;
   const byTag = new Map(config.outbounds.filter(Boolean).map(o => [o.tag, o]));
   const hops = [];
-  for (const o of config.outbounds) {
-    const so = o && o.streamSettings && o.streamSettings.sockopt;
-    const hop = so && so.dialerProxy ? byTag.get(so.dialerProxy) : null;
-    if (!hop || hop.protocol === 'wireguard' || !PROXY_OUT.has(hop.protocol) || !dialsTcpOnly(o)) continue;
+  const viaOf = (o) => (o && o.streamSettings && o.streamSettings.sockopt && o.streamSettings.sockopt.dialerProxy) || '';
+  const proxyHop = (hop) => !!hop && hop.protocol !== 'wireguard' && PROXY_OUT.has(hop.protocol);
+  const relay = (o, hop) => {
     if (!hops.includes(hop.tag)) hops.push(hop.tag);
-    o.streamSettings.sockopt = Object.assign({}, so, { dialerProxy: `${RELAY_IN}~${hop.tag}` });
+    o.streamSettings.sockopt = Object.assign({}, o.streamSettings.sockopt, { dialerProxy: `${RELAY_IN}~${hop.tag}` });
+  };
+  // a cut hop's dialer between it and the hop in front (see above): the dialer → are all its dials TCP only?
+  const cutDialer = (d) => !!d && d.protocol === 'freedom' && /^dpi-/.test(String(d.tag || '')) && proxyHop(byTag.get(viaOf(d)));
+  const cutDialers = new Map();
+  for (const o of config.outbounds) {
+    const hop = viaOf(o) ? byTag.get(viaOf(o)) : null;
+    if (!hop) continue;
+    if (cutDialer(hop)) { cutDialers.set(hop, (cutDialers.has(hop) ? cutDialers.get(hop) : true) && dialsTcpOnly(o)); continue; }
+    if (!proxyHop(hop) || !dialsTcpOnly(o)) continue;
+    relay(o, hop);
   }
+  for (const [d, tcp] of cutDialers) if (tcp) relay(d, byTag.get(viaOf(d)));
   if (!hops.length) return config;
   const pass = RELAY_IN;   // loopback only, and the app's own SOCKS port asks for none
   for (const h of hops) {
@@ -1761,7 +1876,7 @@ function buildRawConfig(server, settings) {
   const cfg = JSON.parse(JSON.stringify((server && server.json) || {}));
   const listen = s.allowLan ? '0.0.0.0' : '127.0.0.1';
   let sniffing = s.enableSniffing
-    ? { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: false }
+    ? { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: false, ipsExcluded: sniffExcludedIps(PRIVATE_IPS) }
     : { enabled: false };
   if (cfg.fakedns) sniffing = { enabled: true, destOverride: [...(sniffing.destOverride || []), 'fakedns'], routeOnly: false };
   cfg.log = Object.assign({}, isPlainObj(cfg.log) ? cfg.log : {}, { loglevel: s.logLevel });
@@ -1784,6 +1899,7 @@ function buildRawConfig(server, settings) {
     }
     bindDirectDials(outs, s.directInterface);
   }
+  applyDirectPorts(cfg, s);   // see buildConfig
   return cfg;
 }
 
@@ -1858,7 +1974,7 @@ function buildPoolConfig(plan, s, listen, sniffing) {
   if (pa) pa.outbounds.forEach(o => reg.add(o));
   // multi-internet, then groups — see buildConfig
   const mw = multiWanAllowed(s) && multiWanApplies(s.multiWan, s.multiWanSkip);
-  const grp = expandGroups(mw ? applyMultiWan(reg.outs, s.multiWan, s.multiWanSkip, { servers: serversByTag(plan), groupSkip: s.groupSkip }) : reg.outs, s.groupSkip);
+  const grp = expandGroups(mw ? applyMultiWan(reg.outs, s.multiWan, s.multiWanSkip, { servers: serversByTag(plan), groupSkip: s.groupSkip }) : reg.outs, s.groupSkip, s.groupProbeSeconds);
   const outs = grp.outbounds.map(sanitizeWgOutbound).map(o => applyWgEndpointIps(o, s.wgEndpointIps));
   const hosts = pinEntryHosts(outs, s.entryHostIps, s.ipv6);   // see buildConfig
   const mwSplit = mw ? finishSplit(outs) : null;
@@ -1901,6 +2017,7 @@ function buildPoolConfig(plan, s, listen, sniffing) {
   // the users' inbounds and rules — after the groups' and the DNS rules, ahead of the private bypass and the entries
   if (lu) lanUsers.applyLanUsers(config, s.lanUsers, { tags: lu.tags, ruleAt: grp.rules.length + dnsPlan.rules.length, sniffing, exitTag: primaryTag, geo: s.geoAssets !== false });
   if (pa) appTargets.applyAppRoutes(config, s.appRoutes, { tags: pa.tags, ruleAt: grp.rules.length + dnsPlan.rules.length, sniffing });
+  applyDirectPorts(config, s);   // see buildConfig
   relayHopDials(config, s.chainRelayPort);   // see buildConfig
   return withGroupTags(config, grp, mwSplit);
 }
@@ -1909,6 +2026,7 @@ function buildPoolConfig(plan, s, listen, sniffing) {
  * Build a *test* config used only to measure real proxy latency.
  * `target` may be a single server object OR an array of servers (a chain).
  *
+ * `opts.cutHello`: the path reads names, so a test cuts the hello as the live core does (helloCut.js).
  * `opts` = { entryHostIps, ipv6 }: a mux probe (mux.js) runs inside a connect,
  * and is handed the names that connect already resolved — under TUN a
  * rebuild's held guard answers no name, so its core dials the address, as the
@@ -1923,7 +2041,7 @@ function buildTestConfig(target, socksPort, opts) {
   const proxyOutbounds = grp.outbounds;
   const hosts = opts ? pinEntryHosts(proxyOutbounds, opts.entryHostIps, opts.ipv6) : null;
   // apply TLS fragment (if the config carries one) so the test matches reality
-  const outbounds = applyEchOutbounds(applyFragments(proxyOutbounds)).concat([{ tag: 'direct', protocol: 'freedom' }]);
+  const outbounds = applyEchOutbounds(applyFragments(opts && opts.cutHello ? cutHellos(proxyOutbounds) : proxyOutbounds)).concat([{ tag: 'direct', protocol: 'freedom' }]);
   return {
     log: { loglevel: 'none' },
     ...(hosts ? { dns: { hosts } } : {}),
@@ -1950,7 +2068,7 @@ function buildTestConfig(target, socksPort, opts) {
  * Same shape as buildTestConfig otherwise: no DNS plan, no interface binding
  * (a ping runs without TUN), fragments applied so the test matches reality.
  */
-function buildMultiTestConfig(targets, ports) {
+function buildMultiTestConfig(targets, ports, opts) {
   const inbounds = [], outbounds = [], rules = [];
   (targets || []).forEach((target, i) => {
     const inTag = `test-in-${i}`, outTag = `test-out-${i}`;
@@ -1963,7 +2081,7 @@ function buildMultiTestConfig(targets, ports) {
   return {
     log: { loglevel: 'none' },
     inbounds,
-    outbounds: applyEchOutbounds(applyFragments(grp.outbounds)).concat([{ tag: 'direct', protocol: 'freedom' }]),
+    outbounds: applyEchOutbounds(applyFragments(opts && opts.cutHello ? cutHellos(grp.outbounds) : grp.outbounds)).concat([{ tag: 'direct', protocol: 'freedom' }]),
     routing: withBalancers({ rules: [...grp.rules, ...rules] }, grp)
   };
 }
@@ -1978,17 +2096,60 @@ function normalizeCustomRules(custom, geo) {
     if (r.domain) {
       let d = splitList(r.domain);
       if (geo === false) d = d.filter(v => !/^geosite:/i.test(v));
+      d = normalizeDomains(d);
       if (d.length) rule.domain = d;
     }
+    // An IP or port value the core cannot read refuses the whole config: left
+    // out (ruleValues.js), said at connect (unreadableRuleNote). A field left
+    // with none takes its rule with it — its other fields alone would match
+    // more than the rule was written for.
     if (r.ip) {
       let ip = splitList(r.ip);
       if (geo === false) ip = ip.filter(v => !/^geoip:/i.test(v));
-      if (ip.length) rule.ip = ip;
+      const readable = RuleValues.usable('ip', ip);
+      if (ip.length && !readable.length) continue;
+      if (readable.length) rule.ip = readable;
     }
-    if (r.port) rule.port = String(r.port);
+    if (r.port) {
+      // as written when the core reads all of it (the config is then byte for byte as before)
+      const port = String(r.port);
+      if (RuleValues.unusable('port', port).length) {
+        const readable = RuleValues.usable('port', port);
+        if (!readable.length) continue;
+        rule.port = readable.join(',');
+      } else rule.port = port;
+    }
     if (rule.domain || rule.ip || rule.port) out.push(rule);
   }
   return out;
+}
+
+/**
+ * The IP and port values of the rules a plan's config is built from that a
+ * core cannot read — buildConfig leaves them out — as one line for the
+ * connect's log, or null (plan 06 O5; Android's TunnelSetup.routingNotes says
+ * the same). Advanced routing's rules for an advanced plan, the custom rules
+ * for a single server or a chain; a pool uses neither. Without it the rule
+ * just seemed not to work.
+ */
+function unreadableRuleNote(plan, s) {
+  const dropped = [];
+  const add = (type, v) => { for (const x of RuleValues.unusable(type, v)) if (!dropped.includes(x)) dropped.push(x); };
+  const mode = plan && plan.mode;
+  if (mode === 'advanced') {
+    for (const r of plan.rules || []) if (r && (r.type === 'ip' || r.type === 'port')) add(r.type, r.value);
+  } else if (mode === 'single' || mode === 'chain') {
+    for (const r of (s && s.customRules) || []) {
+      if (!r || !r.outboundTag) continue;
+      if (r.ip) add('ip', r.ip);
+      if (r.port) add('port', String(r.port));
+    }
+  }
+  if (!dropped.length) return null;
+  return {
+    line: `Routing: ${dropped.length} value(s) in your rules are not an IP or a port a core can read, and are left out: ${dropped.slice(0, 5).join(', ')}${dropped.length > 5 ? ', …' : ''} — fix them in the rule editor`,
+    level: 'warn'
+  };
 }
 
 /**
@@ -2000,6 +2161,24 @@ function normalizeCustomRules(custom, geo) {
  * ConfigBuilder.kt splits on the same pair.
  */
 const SEPARATORS = /[|,]/;
+
+/**
+ * The inbounds' sniffing. What it reads must not take an address from a rule that
+ * names it by itself (sniffRules.js), so it leaves alone the private ranges, what
+ * the IP rules written into this config name, and what a split-tunnel WireGuard of
+ * the plan carries. A rule not written (its target gone, a simple-mode rule under
+ * an advanced plan) says nothing: it must not stop a name being read.
+ *
+ * `sniffRouteOnly` (a router's, service.js): the name chooses the route and the
+ * address stays. A device behind a router may run its own VPN client, whose address
+ * and TLS name belong to different hosts; replacing the address kills it.
+ */
+function sniffingFor(s, plan, ruleIps = []) {
+  if (!s.enableSniffing) return { enabled: false };
+  const carried = planServers(plan).filter(isSplitTunnelWg)
+    .flatMap(server => server.outbound.settings.peers.flatMap(p => (p && p.allowedIPs) || []));
+  return { enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: !!s.sniffRouteOnly, ipsExcluded: sniffExcludedIps([...PRIVATE_IPS, ...ruleIps, ...carried]) };
+}
 
 function splitList(v) {
   if (Array.isArray(v)) return v.map(x => String(x).trim()).filter(Boolean);
@@ -2018,39 +2197,53 @@ function splitList(v) {
  * only the first, noise goes only before the second, so the one that would
  * do nothing is dropped (the parser drops it from the record too) — a record
  * left with neither dials directly.
+ *
+ * `_cutBehind` (helloCut.cutHellos, with the cut on only): a hop behind
+ * another hop whose hello is to be cut as well. Its dialer goes BETWEEN it
+ * and the hop in front — a freedom that dials through that hop — and the hop
+ * now dials the dialer. One dialer per way of cutting AND per hop in front:
+ * two hops behind the same hop share one, two behind different hops never
+ * do (its key names the hop). relayHopDials then moves such a dialer's dial
+ * onto the relay, as it would the hop's own.
  */
 function applyFragments(outbounds) {
-  const byKey = {};   // "frag|noise|strategy" -> tag
+  const byKey = {};   // "frag|noise|strategy[|iface][|via:hop]" -> tag
   const extra = [];
   for (const o of outbounds) {
     if (!o || (!o._fragment && !o._noise)) continue;
     let frag = o._fragment ? String(o._fragment) : '';
     let noise = o._noise ? String(o._noise) : '';
-    delete o._fragment; delete o._noise;
+    const behind = !!o._cutBehind;
+    delete o._fragment; delete o._noise; delete o._cutBehind;
     if (o.protocol === 'masque') {
       if (masqueHttpOf(o.streamSettings && o.streamSettings.tlsSettings) === 'h2') noise = ''; else frag = '';
       if (!frag && !noise) continue;
     }
     const ss = o.streamSettings || (o.streamSettings = {});
     const sockopt = ss.sockopt || (ss.sockopt = {});
-    if (sockopt.dialerProxy) continue;   // chained hop — don't override
+    if (sockopt.dialerProxy && !behind) continue;   // chained hop — don't override
+    const via = behind ? String(sockopt.dialerProxy || '') : '';
     // A pinned outbound (pinEntryHosts) hands its dialer the strategy too: the
     // name is normally resolved before the redirect, but a dialer handed the
     // NAME asks the OS when it is AsIs — the recursion the pin is there to
     // stop. So whichever resolves first, dns.hosts answers. Its own dialer:
     // one shared with an unpinned name would send that name to xray's DNS,
     // which sits behind the very proxy being dialled.
-    const strategy = sockopt.domainStrategy || '';
+    // A hop behind another hands its name to the hop in front, as its dial always did: a strategy of its own
+    // on the dialer would resolve it through Xray's DNS, which rides the very proxy being dialled.
+    const strategy = behind ? '' : (sockopt.domainStrategy || '');
     // An outbound bound to an interface (a multi-internet copy, multiWan.js)
     // leaves by that internet: its dialer is the one that opens the socket,
     // so the binding moves onto the dialer — one dialer per interface.
     const iface = sockopt.interface || '';
-    const key = frag + '|' + noise + '|' + strategy + (iface ? '|' + iface : '');
+    // behind a hop, one that dials TCP only gets a dialer of its own, which the chain relay can take (relayHopDials):
+    // shared with a sibling that may use QUIC, the dialer would stay off the relay and the ws-hop tail loss come back
+    const key = frag + '|' + noise + '|' + strategy + (iface ? '|' + iface : '') + (via ? '|via:' + via + (dialsTcpOnly(o) ? '|tcp' : '|any') : '');
     let tag = byKey[key];
     if (!tag) {
       tag = 'dpi-' + (Object.keys(byKey).length + 1);
       byKey[key] = tag;
-      extra.push(makeFragmentOutbound(tag, frag, noise, strategy, iface));
+      extra.push(makeFragmentOutbound(tag, frag, noise, strategy, iface, via));
     }
     if (iface) delete sockopt.interface;
     sockopt.dialerProxy = tag;
@@ -2100,7 +2293,7 @@ function bindDirectDials(outbounds, name) {
   return outbounds;
 }
 
-function makeFragmentOutbound(tag, fragStr, noiseStr, strategy, iface) {
+function makeFragmentOutbound(tag, fragStr, noiseStr, strategy, iface, via) {
   const settings = { domainStrategy: strategy || 'AsIs' };
   if (fragStr) {
     const p = String(fragStr).split(',').map(s => s.trim());
@@ -2116,6 +2309,8 @@ function makeFragmentOutbound(tag, fragStr, noiseStr, strategy, iface) {
   const o = { tag, protocol: 'freedom', settings };
   // the interface the outbound dialling through it was bound to (applyFragments)
   if (iface) o.streamSettings = { sockopt: { interface: iface } };
+  // the hop in front of the outbound dialling through it (a hop behind a hop, `_cutBehind`)
+  if (via) o.streamSettings = { sockopt: Object.assign({}, o.streamSettings && o.streamSettings.sockopt, { dialerProxy: via }) };
   return o;
 }
 
@@ -2165,4 +2360,4 @@ function fragRange(v, def, floor) {
   return min + '-' + max;
 }
 
-module.exports = { applyEchOutbounds, expandGroups, groupMemberKey, relayHopDials, buildConfig, buildPoolConfig, buildTestConfig, buildMultiTestConfig, buildRoutingRules, buildChainOutbounds, resolverBypassIps, resolverBypassIpsOf, echResolverIpsOf, echQueryOf, wgResolvers, wgEndpointHosts, wgResolverAddresses, entryHosts, withHosts, serverAddressOf, buildRawConfig, rawServerOf, rawModeNotes, entryAddressesOf, isRawJson, rawApplies, dialerTagsOf };
+module.exports = { unreadableRuleNote, pinnedEntryIps, isSplitTunnelWg, targetServer, dialledRecords, applyEchOutbounds, expandGroups, groupMemberKey, GROUP_PROBE_CHOICES, groupProbeSeconds, relayHopDials, buildConfig, buildPoolConfig, buildTestConfig, buildMultiTestConfig, buildRoutingRules, buildChainOutbounds, resolverBypassIps, resolverBypassIpsOf, echResolverIpsOf, echQueryOf, wgResolvers, wgEndpointHosts, wgResolverAddresses, entryHosts, withHosts, serverAddressOf, buildRawConfig, rawServerOf, rawModeNotes, entryAddressesOf, isRawJson, rawApplies, dialerTagsOf };

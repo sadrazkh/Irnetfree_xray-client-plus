@@ -36,6 +36,7 @@
 const crypto = require('crypto');
 const { parseLink, buildShareLink, buildStreamSettings } = require('../parser');
 const { buildMultiTestConfig } = require('../configBuilder');
+const { nestOutbound } = require('../coreCompat');
 
 /** What `geoip:private` means when geoip.dat is not there — configBuilder's own list. */
 const PRIVATE_IPS = [
@@ -488,9 +489,21 @@ const unsharableTags = (t) => new Set([...t.inbounds, ...t.outbounds, ...t.outbo
 
 /* ----------------------------- validation ----------------------------- */
 
+/**
+ * A stored record with its outbound in the nested form (`vnext` / `servers`),
+ * the form every reader here expects. A JSON config kept before v3.3.4 may hold
+ * the flat one (`settings.address`); coreCompat.nestOutbound converts. The same
+ * object when there is nothing to do.
+ */
+function nestedRecord(server) {
+  if (!isObj(server) || !isObj(server.outbound)) return server;
+  const outbound = nestOutbound(server.outbound);
+  return outbound === server.outbound ? server : Object.assign({}, server, { outbound });
+}
+
 /** The stored record or parsed link an outbound dials; null when there is none usable. */
 function outboundTarget(ob, servers) {
-  if (ob.kind === 'server') return findServer(servers, ob.serverId);
+  if (ob.kind === 'server') return nestedRecord(findServer(servers, ob.serverId));
   if (ob.kind === 'link' && ob.link) { try { return parseLink(ob.link); } catch { return null; } }
   return null;
 }
@@ -692,10 +705,15 @@ function serverInbound(i) {
   };
 }
 
-/** The flat VLESS outbound settings the core wants `reverse` on (it refuses it inside vnext). */
+/**
+ * The flat VLESS outbound settings the core wants `reverse` on (it refuses it inside vnext).
+ * `settings` in either form: nested (a record, a parsed link) or already flat.
+ */
 function flatVless(settings, reverseTag) {
-  const v = (settings && settings.vnext && settings.vnext[0]) || {};
-  const u = (v.users && v.users[0]) || {};
+  const st = isObj(settings) ? settings : {};
+  const nested = Array.isArray(st.vnext) && isObj(st.vnext[0]) ? st.vnext[0] : null;
+  const v = nested || st;
+  const u = nested ? ((Array.isArray(nested.users) && nested.users[0]) || {}) : st;
   return { address: v.address, port: v.port, id: u.id, flow: u.flow || '', encryption: u.encryption || 'none', reverse: { tag: reverseTag } };
 }
 

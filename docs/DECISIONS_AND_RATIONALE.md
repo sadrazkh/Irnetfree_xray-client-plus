@@ -210,3 +210,19 @@ Scope checked: `docs/superpowers/`, `docs/SYNC.md`, tag and commit messages, sou
 - **Consequences / limitations:** A change to the shared design has to be made in both repositories. `dev-release.yml` ignores the site's paths, so a site change does not rebuild the dev app.
 - **Do not change without reconsidering:** No external script, stylesheet or font. Asset names in `package.json` (electron-builder) and the patterns in `site/assets/site.js` (`SLOTS`) move together.
 - **Status:** Verified in code (`tests/site.test.js`).
+
+## D-027: A config gets its core's form at the last step, through upstream's own function  (2026-12-14)
+- **Context:** Xray-PattN 26.11.30+ and the official core after 26.11.9 refuse the nested outbound (`settings.vnext` / `settings.servers`) and ignore an outbound-level `mux`. Upstream v1.48.1 answers with `coreCompat.adaptForCore(config, version)`, called by `xrayManager` `start` / `startTest` / `validate`. The scanner already runs through those; the Server tab spawns its core itself (`xserver/core.js`) and wrote the built config as it was.
+- **Decision:** `ServerCore._start` writes `xray.forCore(config, id)` for the engine it is about to spawn (the version is asked of that binary and cached by `xrayManager`), after `xray.validate` tested the same form. `buildServerConfig`, the model, stored records and share links stay nested, as upstream's records do; a record kept flat by an older version is nested when read (`parser.migrateStoredServer` in `plus/configs.js`, `nestOutbound` in `xserver/config.js`), without rewriting the store.
+- **Alternatives considered:** Writing the flat form in `buildServerConfig` and the scan's builders (rejected: a core before 25.10.15 reads only the nested one, the engine can change after the build when the official core refuses plaintext and Xray-PattN takes over, and Mux moved separately at 26.11.24). A Plus-own copy of the conversion (rejected: it would drift from upstream's, as KI-21 does). Keeping the bridge's flat outbound out of the conversion for old cores (rejected: `validate` would still test upstream's form; left as KI-26).
+- **Consequences / limitations:** `xserver/config.json` and the preview differ from `buildServerConfig`'s output by the core's version. A fake `xray` in a test needs `forCore`. KI-26, KI-28.
+- **Do not change without reconsidering:** no code path may write a config for a core without `forCore` / `adaptForCore`; `tests/validateConfigs.test.js` checks that no written config is nested for the suggested core.
+- **Status:** Verified in code (`xserver/core.js` `_start`, `tests/xserver.core.test.js`, `tests/validateConfigs.test.js`); accepted by real cores 26.11.9 and Xray-PattN 26.12.1 (`npm run validate`, 2026-12-14).
+
+## D-028: Sync from the release branch while its tag is not out  (2026-12-14)
+- **Context:** Users who press Update on Xray-PattN get a core that refuses every config of v3.3.3, and upstream's fix was on `release/v1.48.1` with no tag yet. The local clone's old upstream tags also made `git fetch --tags` fail.
+- **Decision:** Sync from `upstream/release/v1.48.1`; the manifest records the branch name and the commit. `tests/plusShell.test.js` accepts a ref that ends in a version after a slash. `sync-upstream.js` fetches without `--tags` when `--tags` fails.
+- **Alternatives considered:** Waiting for the tag (rejected: the breakage is live). Forcing the local tags to the remote's (rejected: it rewrites refs in the owner's clone for a sync that does not need them).
+- **Consequences / limitations:** the manifest's `ref` is not a tag until the next sync (KI-27). The six files the new code requires were added to the synced set verbatim; none is client-only in a way that needed a stub.
+- **Do not change without reconsidering:** the recorded `commit` is what identifies the synced code, not the ref's name.
+- **Status:** Verified in code (`upstream-sync.json`, `scripts/sync-upstream.js`).
