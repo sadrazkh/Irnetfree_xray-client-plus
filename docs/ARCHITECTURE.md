@@ -68,19 +68,19 @@ flowchart TB
 
 ## The code split
 
-`upstream-sync.json` is the authority. Path by path (V: manifest against `git ls-files`; the 41 synced files are grouped by purpose in [SYNC.md](SYNC.md)):
+`upstream-sync.json` is the authority. Path by path (V: manifest against `git ls-files`; the 47 synced files are grouped by purpose in [SYNC.md](SYNC.md)):
 
 | Path | Kind |
 |---|---|
 | `src/main/main.js` | **Own** |
-| every other `src/main/*.js` (25 files) | Synced, do not edit |
+| every other `src/main/*.js` (30 files) | Synced, do not edit |
 | `src/main/plus/`, `src/main/scan/`, `src/main/xserver/` | **Own** |
 | `src/modules/lanUsers/` (2) | Synced, do not edit |
 | `src/preload/preload.js` | **Own** |
 | `src/server/server.js`, `src/server/web-api.js` | **Own** |
 | `src/server/guard.js` | Synced, do not edit |
 | `src/renderer/index.html`, `src/renderer/app.js`, `src/renderer/plus/` | **Own** |
-| every other file in `src/renderer/` and `src/renderer/vendor/` (11) | Synced, do not edit |
+| every other file in `src/renderer/` and `src/renderer/vendor/` (12) | Synced, do not edit |
 | `scripts/validate-configs.js`, `probe-reverse.js`, `probe-scan.js`, `sync-upstream.js`, `update-cdn-ranges.js` | **Own** |
 | `scripts/download-xray.js`, `scripts/gen-icons.js` | Synced, do not edit |
 | `tests/`, `.github/`, `assets/`, `package.json`, docs | **Own** |
@@ -102,7 +102,7 @@ Own code calls synced code. Synced code never calls own code. V: every relative 
 | `xserver/index.js` | `engines` |
 | `src/server/server.js` | `src/server/guard` |
 
-Synced but required only by other synced files, so Plus calls none of it directly: `groups`, `addressSwap`, `targetOutbounds`, `tunAppTargets`, `tunApps`, `multiWan`, `capPeriods`, `jalali`, `src/modules/lanUsers/*`, `src/renderer/modules.js`, `assetUpdater`, `routingProfiles`, `certPin`, `dnsBuilder`. `coreCompat` is reached through `xrayManager` and directly by `scripts/validate-configs.js`. V: `docs/SYNC.md` plus a grep of `require()` edges.
+Synced but required only by other synced files, so Plus calls none of it directly: `groups`, `addressSwap`, `targetOutbounds`, `tunAppTargets`, `tunApps`, `multiWan`, `capPeriods`, `jalali`, `src/modules/lanUsers/*`, `src/renderer/modules.js`, `assetUpdater`, `routingProfiles`, `certPin`, `dnsBuilder`, and since the v1.48.1 sync `directPorts`, `sniffRules`, `helloCut`, `sniSpoof`, `tunPlatform`, `src/renderer/ruleValues.js`. `coreCompat` is reached through `xrayManager` (`startTest`, `validate`, and `forCore`, which `xserver/core.js` and `xserver/index.js` call), directly by `scripts/validate-configs.js`, and for `nestOutbound` by `xserver/config.js` and `scan/substitute.js`. V: `docs/SYNC.md` plus a grep of `require()` edges.
 
 Page-level wrapping: upstream `i18n.js` loads first and `plus/i18n.js` wraps it, asking Plus's own dictionaries first. V: `src/renderer/plus/i18n.js`; load order pinned by `tests/renderer.test.js`.
 
